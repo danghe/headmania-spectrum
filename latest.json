@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "packs": [
+    {
+      "engineApi": 1,
+      "version": 2,
+      "minApp": "3.9.9",
+      "file": "spectrum-v2.pack",
+      "sig": "spectrum-v2.sig",
+      "bytes": 137657
+    }
+  ]
+}

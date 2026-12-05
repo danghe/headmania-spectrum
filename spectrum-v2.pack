@@ -1,0 +1,1892 @@
+HeadMania-Spectrum-Pack 1
+pack-version	2
+engine-api	1
+min-app	3.9.9
+catalog	[{"key":"embers","name":"Embers","hint":"Sparks rise from the outline"},{"key":"charged","name":"Charged embers","hint":"Sparks crackle on the beats"},{"key":"chargednotes","name":"Charged embers + notes","hint":"Crackling sparks, rising notes"},{"key":"satin","name":"Satin bars","hint":"Classic bars, slow gold caps"},{"key":"satinembers","name":"Satin embers","hint":"Bars, embers and rising notes"},{"key":"stave","name":"Plasma stave","hint":"Notes lift off a plasma staff"},{"key":"arcfil","name":"Arc filament","hint":"Plasma tube, sound waves, bolts"},{"key":"notedrift","name":"Note drift","hint":"Notes drift off into the dark"},{"key":"stars","name":"Star constellation","hint":"Stars the music joins up"},{"key":"nebula","name":"Nebula","hint":"Gas that glows with music"},{"key":"nova2","name":"Nova","hint":"The intro\u00e2\u20ac\u2122s burst, low to high"}]
+---
+(function () {
+'use strict';
+// The Play tab's spectrum drawing (owner 2026-12-05; wide windows only, off by default). PORTED UNCHANGED from the
+// design engine the owner chose from — docs/mocks/2026-12-05-spectrum-animation/generator/spectrum_engine.js — so
+// the styles look exactly as on the canvas boards: Embers, Charged embers, Satin bars, Satin embers, Star
+// constellation, Nebula, Nova (reworked) are offered (ui/spectrum.js#SPECTRUM_STYLES); the others ride along unused.
+// 2026-12-05 (council 2, the intro's theme): Charged embers + notes, Plasma stave, Arc filament and Note drift were
+// added, and Satin embers gained notes, from docs/mocks/2026-12-05-spectrum-intro-themes/generator/intro_styles.js
+// (spliced in before rnd(); keep the two in step after a design change).
+// The only change: the factory is invoked and its internals (STYLE, State, render, follow, fit) are exported, so
+// ui/spectrum.js can feed the styles REAL band levels from the host instead of the mock's synthetic song (whose code
+// stays for the reduced-motion still frame before the first real frame arrives). Loaded on demand (dynamic import).
+// To re-sync after a design change: copy the design engine over the body below and keep this header and the export.
+/* eslint-disable */
+const ENGINE = (function () {
+  /* HeadMania - Play-tab spectrum animation options (design mock engine, 2026-12-05; not product code).
+     Synthetic, music-like levels for 31 third-octave bands (20 Hz - 20 kHz), delivered as ~10 "host" updates a
+     second like the planned feature; each canvas animates between updates at the screen's frame rate.
+     Styles: satin | filament | horizon | constellation | aurora | embers.  The same engine runs inside every
+     canvas board (its DCLogic) and in the local render/measurement harness (spectrum_anim.py). */
+  var N = 31;
+  var FC = [20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600,
+            2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000];
+  var OCT = FC.map(function (f) { return Math.log2(f / 1000); });
+  var HOST_DT = 0.1, TOP = 8, PRE = 1.6;
+  var BEAT = 60 / 112, BAR = 4 * BEAT;
+  var FORM = [[4, 'verse'], [4, 'chorus'], [2, 'break'], [4, 'chorus']];
+  var LOOP = 14 * BAR;
+  var BASS = [55, 55, 65.41, 73.42, 49, 49, 61.74, 82.41];
+  var MEL = [0, 3, 5, 7, 5, 3, 2, 0, 3, 5, 7, 10, 7, 5, 3, 2];
+  var ARP = [261.6, 329.6, 392.0, 523.3, 659.3, 523.3, 392.0, 329.6];
+
+  function hash(n) { n = Math.imul(n ^ (n >>> 16), 0x45d9f3b); n = Math.imul(n ^ (n >>> 16), 0x45d9f3b); n ^= n >>> 16; return (n >>> 0) / 4294967296; }
+  function g(u, mu, s) { var d = (u - mu) / s; return Math.exp(-0.5 * d * d); }
+  function sect(t) {
+    var tl = ((t % LOOP) + LOOP) % LOOP, b = tl / BAR, acc = 0;
+    for (var i = 0; i < FORM.length; i++) {
+      if (b < acc + FORM[i][0]) return { kind: FORM[i][1], tin: tl - acc * BAR };
+      acc += FORM[i][0];
+    }
+    return { kind: 'verse', tin: tl };
+  }
+
+  // Instantaneous power per band of a 112 BPM song: kick, bass line, snare, hats, crash, a voice, strings.
+  function power(t, P) {
+    var s = sect(t), k = s.kind;
+    var E = k === 'chorus' ? 1 : (k === 'verse' ? 0.8 : 0.55);
+    var bp = t / BEAT, bi = Math.floor(bp), bt = (bp - bi) * BEAT, bib = ((bi % 4) + 4) % 4;
+    var kick = (k === 'chorus' || (k === 'verse' && (bib === 0 || bib === 2))) ? Math.exp(-bt / 0.12) : 0;
+    if (k === 'verse' && bib === 3 && bt > BEAT / 2) kick = Math.max(kick, 0.7 * Math.exp(-(bt - BEAT / 2) / 0.1));
+    var snare = (k !== 'break' && (bib === 1 || bib === 3)) ? Math.exp(-bt / 0.15) : 0;
+    var hd = k === 'chorus' ? 4 : 2, hp = t / (BEAT / hd), hi = Math.floor(hp), ht = (hp - hi) * BEAT / hd;
+    var hat = k === 'break' ? 0 : Math.exp(-ht / 0.045) * (hi % 2 ? 1 : 0.55);
+    var crash = (k === 'chorus' && s.tin < 2.5) ? Math.exp(-s.tin / 1.1) : 0;
+    var nb = Math.floor(bp / 2), bf = BASS[((nb % 8) + 8) % 8], bT = (bp / 2 - nb) * 2 * BEAT;
+    var bass = (k === 'break' ? 0.25 : 1) * (0.4 + 0.6 * Math.exp(-bT / 0.5)) * Math.min(1, bT / 0.015);
+    var ph = (((t % (2 * BAR)) + 2 * BAR) % (2 * BAR)) / BAR;
+    var sing = ph < 1.5 ? Math.pow(Math.sin(Math.PI * ph / 1.5), 0.3) : 0;
+    var mel = MEL[((bi % 16) + 16) % 16], vf = 220 * Math.pow(2, (mel + 0.15 * Math.sin(t * 34)) / 12);
+    var vEnv = sing * (bt / BEAT < 0.88 ? 1 : 0.5) * (k === 'break' ? 0.45 : (k === 'chorus' ? 1 : 0.75));
+    var F1 = 620 + 160 * Math.sin(t * 1.9 + 0.5 * mel), F2 = 1650 + 520 * Math.sin(t * 0.83 + mel);
+    var cons = sing * Math.exp(-bt / 0.035);
+    var ep = t / (BEAT / 2), ei = Math.floor(ep), et = (ep - ei) * BEAT / 2;              // a piano arpeggio in eighths
+    var pf = ARP[((ei % 8) + 8) % 8] * (((Math.floor(bi / 8) % 2) + 2) % 2 ? 0.8909 : 1), lpf = Math.log2(pf / 1000);
+    var piano = (k === 'break' ? 1 : 0.7) * Math.exp(-et / 0.32) * Math.min(1, et / 0.006);
+    var swell = 0.5 + 0.5 * Math.sin(t * 2 * Math.PI / 8.6);
+    var strings = k === 'break' ? 0.6 + 0.4 * swell : 0.15 * swell;
+    var lvf = Math.log2(vf / 1000), lF1 = Math.log2(F1 / 1000), lF2 = Math.log2(F2 / 1000), lb = Math.log2(bf / 1000);
+    for (var i = 0; i < N; i++) {
+      var u = OCT[i], f = FC[i];
+      var bed = u < -2 ? -25 : -25 - (u + 2) * 3.4;            // the mix's bed: flat to 250 Hz, then ~3.4 dB an octave down
+      if (f < 40) bed -= Math.log2(40 / f) * 9;
+      if (f > 12000) bed -= Math.log2(f / 12000) * 10;
+      var p = Math.pow(10, (bed + 10 * Math.log10(E)) / 10) * (0.85 + 0.3 * swell);
+      p += kick * (0.16 * g(u, -4.18, 0.5) + 0.0012 * g(u, 1.6, 0.8));
+      p += 0.035 * E * bass * (g(u, lb, 0.17) + 0.45 * g(u, lb + 1, 0.17) + 0.15 * g(u, lb + 1.585, 0.2));
+      p += snare * (0.012 * g(u, -2.4, 0.35) + 0.0045 * g(u, 1.8, 1.25));
+      p += 0.0026 * hat * g(u, 3.25, 0.45);
+      p += 0.004 * crash * g(u, 2.8, 1.05);
+      p += 0.010 * vEnv * (0.8 * g(u, lvf, 0.14) + 0.6 * g(u, lF1, 0.33) + 0.45 * g(u, lF2, 0.3) + 0.12 * g(u, 1.55, 0.4));
+      p += 0.0016 * cons * g(u, 2.9, 0.45);
+      p += 0.006 * strings * g(u, -1.3, 1.1);
+      p += 0.007 * piano * (g(u, lpf, 0.13) + 0.5 * g(u, lpf + 1, 0.13) + 0.22 * g(u, lpf + 1.585, 0.15));
+      P[i] = p;
+    }
+  }
+
+  // One host update: the last 100 ms averaged (4 sub-steps), in display units 0..1 (no dB is ever shown).
+  var PW = new Float64Array(N), AV = new Float64Array(N), HC = {}, HK = [];
+  function hostFrame(k, out) {
+    var c = HC[k];
+    if (!c) {
+      AV.fill(0);
+      for (var j = 0; j < 4; j++) { power((k - 1) * HOST_DT + (j + 0.5) * HOST_DT / 4, PW); for (var i = 0; i < N; i++) AV[i] += PW[i] * 0.25; }
+      c = new Float32Array(N);
+      for (var q = 0; q < N; q++) c[q] = Math.max(0, Math.min(1, (10 * Math.log10(AV[q] + 1e-9) + 60) / 52 + (hash(k * 131 + q * 7) - 0.5) * 0.045));
+      HC[k] = c; HK.push(k);
+      if (HK.length > 64) delete HC[HK.shift()];
+    }
+    out.set(c);
+  }
+  var AVG = null;
+  function average() {
+    if (AVG) return AVG;
+    var a = new Float32Array(N), f = new Float32Array(N), n = 0;
+    for (var k = 1; k <= 300; k++) { hostFrame(k, f); for (var i = 0; i < N; i++) a[i] += f[i]; n++; }
+    for (var q = 0; q < N; q++) a[q] /= n;
+    return (AVG = a);
+  }
+
+  function follow(v, tgt, dt, att, rel) {      // rel may be one time constant or one per band
+    var ka = 1 - Math.exp(-dt / att), kr = rel.length ? 0 : 1 - Math.exp(-dt / rel);
+    for (var i = 0; i < N; i++) { var d = tgt[i] - v[i]; v[i] += d * (d > 0 ? ka : (rel.length ? 1 - Math.exp(-dt / rel[i]) : kr)); }
+  }
+  function yOf(v, h) { return h - 2 - v * (h - TOP - 2); }
+  function xsFor(w, s) {
+    if (s.xw !== w) { s.xw = w; s.xs = new Float32Array(N); for (var i = 0; i < N; i++) s.xs[i] = (i + 0.5) * w / N; }
+    return s.xs;
+  }
+  // A smooth line through the band points (mid-point quadratics), from the left edge of the first band to the right edge of the last.
+  function smooth(ctx, xs, ys) {
+    var xl = xs[0] - (xs[1] - xs[0]) / 2, xr = xs[N - 1] + (xs[N - 1] - xs[N - 2]) / 2;
+    ctx.moveTo(xl, ys[0]); ctx.lineTo(xs[0], ys[0]);
+    for (var i = 1; i < N - 1; i++) ctx.quadraticCurveTo(xs[i], ys[i], (xs[i] + xs[i + 1]) / 2, (ys[i] + ys[i + 1]) / 2);
+    ctx.quadraticCurveTo(xs[N - 1], ys[N - 1], xr, ys[N - 1]);
+    return [xl, xr];
+  }
+  function rr(ctx, x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, h, w / 2));
+    ctx.moveTo(x, y + h); ctx.lineTo(x, y + r); ctx.arcTo(x, y, x + r, y, r); ctx.lineTo(x + w - r, y);
+    ctx.arcTo(x + w, y, x + w, y + r, r); ctx.lineTo(x + w, y + h); ctx.closePath();
+  }
+  var SPR = {};
+  function sprite(rgb, dpr, core) {
+    var key = rgb + '|' + dpr + '|' + core;
+    if (SPR[key]) return SPR[key];
+    var S = Math.round(12 * dpr), c = document.createElement('canvas'), x;
+    c.width = c.height = S; x = c.getContext('2d', { willReadFrequently: true });
+    var gr = x.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    gr.addColorStop(0, 'rgba(' + rgb + ',1)'); gr.addColorStop(core, 'rgba(' + rgb + ',0.92)');
+    gr.addColorStop(Math.min(0.9, core * 2), 'rgba(' + rgb + ',0.22)'); gr.addColorStop(1, 'rgba(' + rgb + ',0)');
+    x.fillStyle = gr; x.fillRect(0, 0, S, S);
+    return (SPR[key] = c);
+  }
+  function vgrad(ctx, y0, y1, stops) {
+    var q = ctx.createLinearGradient(0, y0, 0, y1);
+    for (var i = 0; i < stops.length; i++) q.addColorStop(stops[i][0], stops[i][1]);
+    return q;
+  }
+  // A vertical gradient drawn once per size into its own canvas, then copied through the current path as a clip. In
+  // software drawing a large gradient fill costs ~3x a clip + copy of the same pixels (measured 1.6 vs 0.55 ms at
+  // 2880 x 450), and the result is the same picture.
+  function gradLayer(s, key, w, h, dpr, stops) {
+    var L = s.cache[key];
+    if (!L) {
+      L = s.cache[key] = document.createElement('canvas'); L.width = Math.max(1, Math.round(w * dpr)); L.height = Math.max(1, Math.round(h * dpr));
+      var x = L.getContext('2d', { willReadFrequently: !!s.cpu }); x.setTransform(dpr, 0, 0, dpr, 0, 0); x.fillStyle = vgrad(x, TOP, h, stops); x.fillRect(0, 0, w, h);
+    }
+    return L;
+  }
+  function clipBlit(ctx, L, w, h) { ctx.save(); ctx.clip(); ctx.drawImage(L, 0, 0, w, h); ctx.restore(); }
+  function peaks(s, dt, hold, accel) {
+    for (var i = 0; i < N; i++) {
+      var v = s.v[i];
+      if (v >= s.cap[i]) { s.cap[i] = v; s.hold[i] = hold; s.vel[i] = 0; s.top[i] = v; }
+      else if (s.hold[i] > 0) s.hold[i] -= dt;
+      else { s.vel[i] += accel * dt; s.cap[i] = Math.max(v, s.cap[i] - s.vel[i] * dt); }
+    }
+  }
+  function peakState(s) { s.cap = new Float32Array(N); s.hold = new Float32Array(N); s.vel = new Float32Array(N); s.top = new Float32Array(N); }
+
+  // The album-colour palettes (the mock's cover is drawn, not a photo, so its three colours are given here).
+  var PAL = { cover: ['#b3261e', '#4f9a4a', '#e8d9a8'], blue: ['#2f6fb5', '#7fc4e8', '#d8e4ec'], warm: ['#e07a3a', '#c2386b', '#f2c14e'] };
+  var PALC = {};
+  function tame(hex) {             // keep any cover calm: saturation at most 0.62, lightness 0.55-0.74
+    var r = parseInt(hex.substr(1, 2), 16) / 255, gg = parseInt(hex.substr(3, 2), 16) / 255, b = parseInt(hex.substr(5, 2), 16) / 255;
+    var mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), l = (mx + mn) / 2, d = mx - mn, h = 0, s = 0;
+    if (d) { s = d / (1 - Math.abs(2 * l - 1)); h = mx === r ? ((gg - b) / d) % 6 : mx === gg ? (b - r) / d + 2 : (r - gg) / d + 4; h *= 60; if (h < 0) h += 360; }
+    s = Math.min(s, 0.62); l = Math.max(0.55, Math.min(0.74, l));
+    var C = (1 - Math.abs(2 * l - 1)) * s, X = C * (1 - Math.abs((h / 60) % 2 - 1)), m = l - C / 2, rgb;
+    rgb = h < 60 ? [C, X, 0] : h < 120 ? [X, C, 0] : h < 180 ? [0, C, X] : h < 240 ? [0, X, C] : h < 300 ? [X, 0, C] : [C, 0, X];
+    return rgb.map(function (q) { return Math.round((q + m) * 255); }).join(',');
+  }
+  function palette(name) { name = PAL[name] ? name : 'cover'; return PALC[name] || (PALC[name] = PAL[name].map(tame)); }
+
+  var STYLE = {
+    // A - slim bars in the app's blue; a thin gold cap waits, then drifts down and fades.
+    satin: {
+      att: 0.035, rel: 0.30, init: peakState,
+      step: function (s, t, dt) { peaks(s, dt, 0.75, 0.42); },
+      draw: function (ctx, w, h, s, t, dpr) {
+        var xs = xsFor(w, s), slot = w / N, bw = Math.max(2, slot * 0.5), r = Math.min(3, bw / 2), i, y;
+        var gr = gradLayer(s, 'satinL', w, h, dpr || 1, [[0, 'rgba(190,220,248,0.95)'], [0.45, 'rgba(122,176,224,0.62)'], [1, 'rgba(86,180,212,0.10)']]);
+        ctx.beginPath();
+        for (i = 0; i < N; i++) { y = yOf(s.v[i], h); ctx.rect(xs[i] - bw / 2 - 2, y - 2, bw + 4, h - y + 2); }
+        ctx.fillStyle = 'rgba(122,176,224,0.06)'; ctx.fill();
+        ctx.beginPath();
+        for (i = 0; i < N; i++) { y = yOf(s.v[i], h); rr(ctx, xs[i] - bw / 2, y, bw, h - y, r); }
+        clipBlit(ctx, gr, w, h);
+        ctx.fillStyle = '#e8b86d';
+        for (i = 0; i < N; i++) {
+          ctx.globalAlpha = 0.92 * (s.hold[i] > 0 ? 1 : Math.max(0.15, 1 - (s.top[i] - s.cap[i]) * 2.4));
+          ctx.fillRect(xs[i] - bw / 2, yOf(s.cap[i], h) - 4, bw, 2);
+        }
+        ctx.globalAlpha = 1;
+      },
+      still: function (s, a) { s.v.set(a); for (var i = 0; i < N; i++) { s.cap[i] = Math.min(1, a[i] + 0.05); s.top[i] = s.cap[i]; s.hold[i] = 1; } }
+    },
+    // B - one warm gold line; where it was a moment ago stays behind as fading blue threads (a long exposure).
+    filament: {
+      att: 0.05, rel: 0.26,
+      init: function (s) { s.hist = []; s.tAcc = 0; s.heat = new Float32Array(N); },
+      step: function (s, t, dt) {
+        s.tAcc += dt;
+        if (s.tAcc >= 0.06) { s.tAcc = 0; s.hist.push(Float32Array.from(s.v)); if (s.hist.length > 4) s.hist.shift(); }
+        var old = s.hist.length ? s.hist[0] : s.v, kc = 1 - Math.exp(-dt / 0.12);
+        for (var i = 0; i < N; i++) s.heat[i] += (Math.max(0, Math.min(1, (s.v[i] - old[i]) * 7)) - s.heat[i]) * kc;   // where the music just rose
+      },
+      draw: function (ctx, w, h, s, t, dpr, pal, dt) {
+        var xs = xsFor(w, s), ys = s.ys || (s.ys = new Float32Array(N)), i;
+        // The wake: one after-image canvas that fades a little every frame and gets the current line drawn into it.
+        var tr = s.cache.trail, tc;
+        if (!tr) { tr = s.cache.trail = document.createElement('canvas'); tr.width = Math.round(w * dpr); tr.height = Math.round(h * dpr); s.cache.tctx = tr.getContext('2d', { willReadFrequently: !!s.cpu }); }
+        tc = s.cache.tctx; tc.setTransform(dpr, 0, 0, dpr, 0, 0);
+        for (i = 0; i < N; i++) ys[i] = yOf(s.v[i], h);
+        // Fixed 30 steps a second whatever the screen's rate: each fade step is then >= 15 %, large enough for 8-bit
+        // colour to fade fully to nothing (tiny steps at 144-240 Hz leave a grey haze that never clears).
+        s.tick = (s.tick || 0) + (dt || 0);
+        if (s.tick >= 1 / 30) {
+          tc.globalCompositeOperation = 'destination-out'; tc.fillStyle = 'rgba(0,0,0,' + (1 - Math.exp(-Math.min(0.1, s.tick) / 0.2)).toFixed(4) + ')'; tc.fillRect(0, 0, w, h);
+          tc.globalCompositeOperation = 'source-over'; tc.lineJoin = 'round'; tc.lineWidth = 1.2;
+          tc.strokeStyle = 'rgba(86,180,212,0.5)'; tc.beginPath(); smooth(tc, xs, ys); tc.stroke();
+          s.tick = 0;
+        }
+        ctx.drawImage(tr, 0, 0, w, h);
+        ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+        ctx.beginPath(); var e = smooth(ctx, xs, ys); ctx.lineTo(e[1], h); ctx.lineTo(e[0], h); ctx.closePath();
+        ctx.fillStyle = s.cache.fil || (s.cache.fil = vgrad(ctx, TOP, h, [[0, 'rgba(212,160,86,0.13)'], [0.7, 'rgba(212,160,86,0.02)'], [1, 'rgba(212,160,86,0)']])); ctx.fill();
+        ctx.beginPath(); smooth(ctx, xs, ys);
+        ctx.strokeStyle = 'rgba(232,184,109,0.15)'; ctx.lineWidth = 6; ctx.stroke();
+        var hot = ctx.createLinearGradient(0, 0, w, 0);   // the filament glows hotter (whiter) where the music just rose
+        for (i = 0; i < N; i++) { var q = s.heat[i]; hot.addColorStop(xs[i] / w, 'rgba(' + Math.round(236 + 19 * q) + ',' + Math.round(190 + 52 * q) + ',' + Math.round(118 + 106 * q) + ',0.96)'); }
+        ctx.strokeStyle = hot; ctx.lineWidth = 1.6; ctx.stroke();
+      },
+      still: function (s, a) { s.v.set(a); s.heat.fill(0); }
+    },
+    // C - the last two seconds recede like hills toward a horizon; the newest line is gold, older ones cool to blue.
+    horizon: {
+      att: 0.05, rel: 0.22,
+      init: function (s) { s.hist = []; s.since = 0; },
+      step: function (s, t, dt) {
+        s.since += dt;
+        if (s.since >= 0.15) { s.since -= 0.15; s.hist.unshift(Float32Array.from(s.v)); if (s.hist.length > 14) s.hist.pop(); }
+      },
+      draw: function (ctx, w, h, s) {
+        var xs0 = xsFor(w, s), xs = s.hx || (s.hx = new Float32Array(N)), ys = s.ys || (s.ys = new Float32Array(N));
+        var front = h - 2, hz = h * 0.24, A0 = (h - TOP) * 0.66, ph = Math.min(1, s.since / 0.15), NR = 14, cx = w / 2, j, i;
+        ctx.lineJoin = 'round';
+        for (j = s.hist.length - 1; j >= -1; j--) {
+          var vals = j < 0 ? s.v : s.hist[j], age = j < 0 ? 0 : j + ph;
+          var base = hz + (front - hz) / (1 + age * 0.27), amp = A0 * (0.32 + 0.68 / (1 + age * 0.115)), sx = 1 - 0.014 * age;
+          for (i = 0; i < N; i++) { xs[i] = cx + (xs0[i] - cx) * sx; ys[i] = base - vals[i] * amp; }
+          ctx.beginPath(); var e = smooth(ctx, xs, ys); ctx.lineTo(e[1], base + 2); ctx.lineTo(e[0], base + 2); ctx.closePath();
+          ctx.fillStyle = '#0a0a0f'; ctx.fill();
+          if (j < 0) { ctx.fillStyle = s.cache.hz || (s.cache.hz = vgrad(ctx, TOP, h, [[0, 'rgba(212,160,86,0.12)'], [1, 'rgba(212,160,86,0.01)']])); ctx.fill(); }
+          var mix = Math.min(1, age / 4), fade = Math.max(0, Math.min(1, (NR - age) / 3));
+          ctx.strokeStyle = 'rgb(' + Math.round(240 - 118 * mix) + ',' + Math.round(196 - 20 * mix) + ',' + Math.round(128 + 96 * mix) + ')';
+          ctx.globalAlpha = (j < 0 ? 0.95 : 0.78 * Math.pow(1 - age / (NR + 1), 1.3)) * fade;
+          ctx.lineWidth = j < 0 ? 1.7 : 1.1;
+          ctx.beginPath(); smooth(ctx, xs, ys); ctx.stroke(); ctx.globalAlpha = 1;
+        }
+      },
+      still: function (s, a) {
+        s.v.set(a); s.hist = []; s.since = 0;
+        for (var j = 0; j < 9; j++) { var q = new Float32Array(N); for (var i = 0; i < N; i++) q[i] = a[i] * (1 - 0.02 * j); s.hist.push(q); }
+      }
+    },
+    // D - a quiet field of points; the music lights them from below, a gold point floats at each band's recent peak.
+    constellation: {
+      att: 0.04, rel: 0.32, init: peakState,
+      step: function (s, t, dt) { peaks(s, dt, 0.9, 0.30); },
+      draw: function (ctx, w, h, s, t, dpr) {
+        var xs = xsFor(w, s), R = Math.max(4, Math.round((h - TOP) / 17)), py = (h - TOP - 4) / (R - 1), i, r, S = 12;
+        var lay = s.cache.dots;
+        if (!lay) {
+          lay = s.cache.dots = document.createElement('canvas'); lay.width = Math.round(w * dpr); lay.height = Math.round(h * dpr);
+          var lc = lay.getContext('2d', { willReadFrequently: true }); lc.setTransform(dpr, 0, 0, dpr, 0, 0); lc.fillStyle = 'rgba(255,255,255,0.075)';
+          for (i = 0; i < N; i++) for (r = 0; r < R; r++) { lc.beginPath(); lc.arc(xs[i], h - 4 - r * py, 1.3, 0, 6.2832); lc.fill(); }
+        }
+        ctx.drawImage(lay, 0, 0, w, h);
+        var blue = sprite('150,198,240', dpr, 0.16), gold = sprite('240,196,120', dpr, 0.2);
+        for (i = 0; i < N; i++) {
+          var L = s.v[i] * R;
+          for (r = 0; r < R && r < L; r++) {
+            ctx.globalAlpha = Math.min(1, L - r) * (0.42 + 0.58 * (r + 1) / R);
+            ctx.drawImage(blue, xs[i] - S / 2, h - 4 - r * py - S / 2, S, S);
+          }
+          var fade = s.hold[i] > 0 ? 1 : Math.max(0, 1 - (s.top[i] - s.cap[i]) * 2.6);
+          if (fade > 0.02) { ctx.globalAlpha = 0.8 * fade; ctx.drawImage(gold, xs[i] - 7, Math.max(6, h - 4 - (s.cap[i] * R + 0.35) * py) - 7, 14, 14); }
+        }
+        ctx.globalAlpha = 1;
+      },
+      still: function (s, a) { s.v.set(a); for (var i = 0; i < N; i++) { s.cap[i] = 0; s.top[i] = 1; s.hold[i] = 0; } }
+    },
+    // E - three soft veils in the album cover's own colours (fast, slower, slowest), blended like light.
+    aurora: {
+      att: 0.04, rel: 0.22,
+      init: function (s) { s.m = new Float32Array(N); s.l = new Float32Array(N); },
+      step: function (s, t, dt) { follow(s.m, s.tgt, dt, 0.12, 0.75); follow(s.l, s.tgt, dt, 0.35, 1.9); },
+      draw: function (ctx, w, h, s, t, dpr, pal) {
+        var xs = xsFor(w, s), ys = s.ys || (s.ys = new Float32Array(N)), c = palette(pal);
+        ctx.globalCompositeOperation = 'lighter'; ctx.lineJoin = 'round';
+        var layers = [[s.l, c[2], 0.15, 0], [s.m, c[1], 0.26, 2.1], [s.v, c[0], 0.38, 4.2]];
+        for (var k = 0; k < 3; k++) {
+          var vals = layers[k][0], rgb = layers[k][1], al = layers[k][2], vmax = 0, i;
+          for (i = 0; i < N; i++) { var v = vals[i] * (0.94 + 0.06 * Math.sin(i * 0.8 - t * 1.6 + layers[k][3])); ys[i] = yOf(v, h); if (v > vmax) vmax = v; }
+          var top = yOf(vmax, h);
+          ctx.beginPath(); var e = smooth(ctx, xs, ys); ctx.lineTo(e[1], h); ctx.lineTo(e[0], h); ctx.closePath();
+          ctx.fillStyle = vgrad(ctx, top, h, [[0, 'rgba(' + rgb + ',' + al + ')'], [0.35, 'rgba(' + rgb + ',' + (al * 0.22) + ')'], [0.8, 'rgba(' + rgb + ',0)']]); ctx.fill();
+          if (k === 2) {
+            ctx.beginPath(); smooth(ctx, xs, ys);
+            ctx.strokeStyle = 'rgba(' + rgb + ',0.14)'; ctx.lineWidth = 8; ctx.stroke();
+            ctx.strokeStyle = 'rgba(' + rgb + ',0.55)'; ctx.lineWidth = 1.2; ctx.stroke();
+          }
+        }
+        ctx.globalCompositeOperation = 'source-over';
+      },
+      still: function (s, a) { s.v.set(a); s.m.set(a); s.l.set(a); }
+    },
+    // F - sparks leave the music's outline and drift up; bass gives slow gold motes, treble quick blue sparks.
+    embers: {
+      att: 0.04, rel: 0.30,
+      init: function (s) {
+        var M = 260; s.M = M; s.next = 0; s.rng = 12345;
+        s.px = new Float32Array(M); s.py = new Float32Array(M); s.vx = new Float32Array(M); s.vy = new Float32Array(M);
+        s.age = new Float32Array(M); s.life = new Float32Array(M); s.sz = new Float32Array(M); s.kind = new Uint8Array(M); s.acc = new Float32Array(N);
+      },
+      step: function (s, t, dt) {
+        var i, p;
+        for (i = 0; i < N; i++) {
+          var v = s.v[i], lo = i / (N - 1);
+          s.acc[i] += dt * 13 * v * v * v * (0.6 + 0.8 * lo);
+          while (s.acc[i] >= 1) {
+            s.acc[i] -= 1; p = s.next; s.next = (s.next + 1) % s.M;
+            s.px[p] = (i + 0.5 + (rnd(s) - 0.5) * 0.8) / N; s.py[p] = v + (rnd(s) - 0.5) * 0.02;
+            s.vy[p] = (0.10 + 0.18 * v) * (0.55 + 0.65 * lo); s.vx[p] = (rnd(s) - 0.5) * 0.012;
+            s.age[p] = 0; s.life[p] = 0.9 + rnd(s) * 1.1; s.sz[p] = 2.7 - 1.5 * lo; s.kind[p] = lo < 0.38 ? 0 : (lo < 0.68 ? 1 : 2);
+          }
+        }
+        for (p = 0; p < s.M; p++) {
+          if (s.life[p] <= 0) continue;
+          s.age[p] += dt;
+          if (s.age[p] >= s.life[p]) { s.life[p] = 0; continue; }
+          s.px[p] += s.vx[p] * dt; s.py[p] += s.vy[p] * dt;
+        }
+      },
+      draw: function (ctx, w, h, s, t, dpr) {
+        var xs = xsFor(w, s), ys = s.ys || (s.ys = new Float32Array(N)), i, p;
+        for (i = 0; i < N; i++) ys[i] = yOf(s.v[i], h);
+        ctx.beginPath(); var e = smooth(ctx, xs, ys); ctx.lineTo(e[1], h); ctx.lineTo(e[0], h); ctx.closePath();
+        clipBlit(ctx, gradLayer(s, 'embL', w, h, dpr || 1, [[0, 'rgba(212,160,86,0.07)'], [1, 'rgba(212,160,86,0)']]), w, h);
+        ctx.beginPath(); smooth(ctx, xs, ys); ctx.strokeStyle = 'rgba(232,184,109,0.32)'; ctx.lineWidth = 1; ctx.stroke();
+        var spr = [sprite('236,190,112', dpr, 0.2), sprite('246,228,196', dpr, 0.2), sprite('140,196,236', dpr, 0.2)];
+        ctx.globalCompositeOperation = 'lighter';
+        for (p = 0; p < s.M; p++) {
+          if (s.life[p] <= 0) continue;
+          var q = 1 - s.age[p] / s.life[p], a = q * q * Math.min(1, s.age[p] / 0.08), z = s.sz[p] * 3.8 * (0.7 + 0.3 * q);
+          ctx.globalAlpha = a; ctx.drawImage(spr[s.kind[p]], s.px[p] * w - z / 2, yOf(s.py[p], h) - z / 2, z, z);
+        }
+        ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+      },
+      still: function (s, a) {
+        s.v.set(a); s.life.fill(0);
+        for (var p = 0; p < 40; p++) {
+          var i = Math.floor(rnd(s) * N), lo = i / (N - 1);
+          s.px[p] = (i + 0.5) / N; s.py[p] = a[i] + 0.02 + rnd(s) * 0.16; s.age[p] = rnd(s) * 0.7; s.life[p] = 1.4;
+          s.sz[p] = 2.7 - 1.5 * lo; s.kind[p] = lo < 0.38 ? 0 : (lo < 0.68 ? 1 : 2);
+        }
+      }
+    }
+  };
+  // Electric and big-bang styles (owner 2026-12-05: "something maybe to fit the electrical team or the universe big bang intro").
+  function rises(s, dt, tau) {      // how fast each band is rising right now, smoothed (0 when steady or falling)
+    var kc = 1 - Math.exp(-dt / tau);
+    for (var i = 0; i < N; i++) {
+      var r = Math.max(0, (s.v[i] - s.prev[i]) / Math.max(dt, 1e-3));
+      s.heat[i] += (Math.min(1, r * 1.8) - s.heat[i]) * kc; s.prev[i] = s.v[i];
+    }
+  }
+  function bolt(ctx, x1, y1, x2, y2, disp, seed) {   // a forked-lightning stroke by midpoint displacement (as the banner draws it)
+    var st = { rng: (seed >>> 0) || 1 };
+    ctx.moveTo(x1, y1);
+    (function seg(ax, ay, bx, by, d, depth) {
+      if (!depth) { ctx.lineTo(bx, by); return; }
+      var dx = bx - ax, dy = by - ay, L = Math.sqrt(dx * dx + dy * dy) || 1, o = (rnd(st) - 0.5) * d;
+      var mx = (ax + bx) / 2 - dy / L * o, my = (ay + by) / 2 + dx / L * o;
+      seg(ax, ay, mx, my, d / 2, depth - 1); seg(mx, my, bx, by, d / 2, depth - 1);
+    })(x1, y1, x2, y2, disp, 3);
+  }
+  STYLE.livewire = {
+    // G - the banner's electricity as the spectrum: one live wire through the bands, drawn like the banner (bloom, blue
+    // neon, white-hot core). Steady music = a smooth glowing wire; where a band jumps it crackles and throws a spark.
+    att: 0.04, rel: 0.28,
+    init: function (s) { s.rng = 777; s.prev = new Float32Array(N); s.heat = new Float32Array(N); s.jit = new Float32Array(N * 2); s.jt = 0; s.br = []; },
+    step: function (s, t, dt) {
+      rises(s, dt, 0.08);
+      var i;
+      s.jt += dt;
+      if (s.jt >= 0.05) { s.jt = 0; for (i = 0; i < s.jit.length; i++) s.jit[i] = rnd(s) - 0.5; }   // the crackle changes 20 times a second
+      for (i = 0; i < N; i++) if (s.heat[i] > 0.45 && rnd(s) < dt * 8 * s.heat[i])
+        s.br.push({ i: i, age: 0, life: 0.1 + rnd(s) * 0.12, seed: Math.floor(rnd(s) * 4e9), len: 14 + rnd(s) * 24, ang: -Math.PI / 2 + (rnd(s) - 0.5) * 1.2 });
+      for (var b = s.br.length - 1; b >= 0; b--) { s.br[b].age += dt; if (s.br[b].age > s.br[b].life) s.br.splice(b, 1); }
+      if (s.br.length > 24) s.br.splice(0, s.br.length - 24);
+    },
+    draw: function (ctx, w, h, s) {
+      var xs = xsFor(w, s), P = s.P || (s.P = new Float32Array((N * 3 + 1) * 2)), n = 0, i, k, e = 0;
+      for (i = 0; i < N; i++) e += s.heat[i];
+      e = Math.min(1, e / 8);
+      P[n++] = 0; P[n++] = yOf(s.v[0], h);
+      for (i = 0; i < N; i++) {
+        var y = yOf(s.v[i], h);
+        P[n++] = xs[i]; P[n++] = y;
+        if (i < N - 1) {
+          var y2 = yOf(s.v[i + 1], h), amp = 1.4 + 12 * Math.max(s.heat[i], s.heat[i + 1]);
+          for (k = 1; k <= 2; k++) { P[n++] = xs[i] + (xs[i + 1] - xs[i]) * k / 3; P[n++] = y + (y2 - y) * k / 3 + s.jit[i * 2 + k - 1] * amp; }
+        }
+      }
+      P[n++] = w; P[n++] = yOf(s.v[N - 1], h);
+      function wire() { ctx.beginPath(); ctx.moveTo(P[0], P[1]); for (k = 2; k < n; k += 2) ctx.lineTo(P[k], P[k + 1]); }
+      wire(); ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+      ctx.fillStyle = s.cache.lw || (s.cache.lw = vgrad(ctx, TOP, h, [[0, 'rgba(56,189,248,0.10)'], [0.75, 'rgba(56,189,248,0.01)'], [1, 'rgba(56,189,248,0)']])); ctx.fill();
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      wire();
+      ctx.strokeStyle = 'rgba(56,189,248,0.10)'; ctx.lineWidth = 7 + 8 * e; ctx.stroke();    // bloom
+      ctx.strokeStyle = 'rgba(56,189,248,0.85)'; ctx.lineWidth = 1.6; ctx.stroke();          // neon
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 0.9; ctx.stroke();         // white-hot core
+      for (var b = 0; b < s.br.length; b++) {                                                // sparks where a band jumped
+        var br = s.br[b], x0 = xs[br.i], y0 = yOf(s.v[br.i], h), f = 1 - br.age / br.life;
+        ctx.beginPath(); bolt(ctx, x0, y0, x0 + Math.cos(br.ang) * br.len, y0 + Math.sin(br.ang) * br.len, br.len * 0.55, br.seed);
+        ctx.globalAlpha = 0.14 * f; ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 5; ctx.stroke();
+        ctx.globalAlpha = 0.9 * f; ctx.strokeStyle = '#bae6fd'; ctx.lineWidth = 1; ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    },
+    still: function (s, a) { s.v.set(a); s.heat.fill(0); s.jit.fill(0); s.br = []; }
+  };
+  STYLE.nova = {
+    // H - the launch intro's big bang: the spectrum as a half-sunburst rising from a point at the bottom (bass left,
+    // treble right); its core breathes with the bass and particles fly outward where the music rises.
+    att: 0.04, rel: 0.30,
+    init: function (s) {
+      s.rng = 4242; s.prev = new Float32Array(N); s.heat = new Float32Array(N); s.bass = 0; s.M = 180; s.next = 0;
+      s.pa = new Float32Array(s.M); s.pr = new Float32Array(s.M); s.pv = new Float32Array(s.M); s.age = new Float32Array(s.M); s.life = new Float32Array(s.M); s.kind = new Uint8Array(s.M); s.acc = new Float32Array(N);
+    },
+    step: function (s, t, dt) {
+      rises(s, dt, 0.08);
+      var i, p, b = 0;
+      for (i = 0; i < 7; i++) b += s.v[i] / 7;
+      s.bass += (b - s.bass) * (b > s.bass ? 1 - Math.exp(-dt / 0.04) : 1 - Math.exp(-dt / 0.3));
+      for (i = 0; i < N; i++) {
+        s.acc[i] += dt * (6 * Math.pow(s.heat[i], 1.5) + 0.5 * Math.pow(s.v[i], 3));
+        while (s.acc[i] >= 1) {
+          s.acc[i] -= 1; p = s.next; s.next = (s.next + 1) % s.M;
+          s.pa[p] = Math.PI * (0.93 - 0.86 * (i + 0.5 + (rnd(s) - 0.5) * 0.9) / N); s.pr[p] = (0.14 + 0.86 * Math.pow(s.v[i], 1.8)) * (0.8 + rnd(s) * 0.2);
+          s.pv[p] = 0.22 + 0.4 * s.v[i] + rnd(s) * 0.12; s.age[p] = 0; s.life[p] = 0.7 + rnd(s) * 0.8; s.kind[p] = rnd(s) < 0.35 ? 0 : 1;
+        }
+      }
+      for (p = 0; p < s.M; p++) { if (s.life[p] <= 0) continue; s.age[p] += dt; if (s.age[p] >= s.life[p]) { s.life[p] = 0; continue; } s.pr[p] += s.pv[p] * dt; }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var cx = w / 2, cy = h - 3, Ry = h - TOP - 6, Rx = Math.min(w / 2 - 8, Ry * 1.75), sx = Rx / Ry, i, p;
+      var T = s.T || (s.T = new Float32Array(N * 2)), A = s.A || (s.A = new Float32Array(N));
+      var stars = s.cache.stars;
+      if (!stars) {                                               // a still sprinkle of dim stars (drawn once per size)
+        stars = s.cache.stars = document.createElement('canvas'); stars.width = Math.round(w * dpr); stars.height = Math.round(h * dpr);
+        var sc = stars.getContext('2d', { willReadFrequently: true }), q = { rng: 99 }; sc.setTransform(dpr, 0, 0, dpr, 0, 0);
+        for (i = 0; i < Math.round(w * h / 2600); i++) { sc.fillStyle = 'rgba(200,225,255,' + (0.06 + rnd(q) * 0.16).toFixed(2) + ')'; sc.fillRect(rnd(q) * w, rnd(q) * h, 1.1, 1.1); }
+      }
+      ctx.drawImage(stars, 0, 0, w, h);
+      for (i = 0; i < N; i++) { A[i] = Math.PI * (0.93 - 0.86 * (i + 0.5) / N); var rr = 0.18 + 0.82 * Math.pow(s.v[i], 1.25); T[i * 2] = Math.cos(A[i]) * rr; T[i * 2 + 1] = Math.sin(A[i]) * rr; }
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.save(); ctx.translate(cx, cy); ctx.scale(sx, 1);
+      // a soft corona under the rays (no outline: a burst, not a shape)
+      ctx.beginPath(); ctx.moveTo(0, 0);
+      for (i = 0; i < N; i++) ctx.lineTo(T[i * 2] * Ry * 0.92, -T[i * 2 + 1] * Ry * 0.92);
+      ctx.closePath();
+      ctx.fillStyle = s.cache.nova || (s.cache.nova = (function () { var q = ctx.createRadialGradient(0, 0, 0, 0, 0, Ry);
+        q.addColorStop(0, 'rgba(255,255,255,0.30)'); q.addColorStop(0.18, 'rgba(186,230,253,0.16)'); q.addColorStop(0.6, 'rgba(56,189,248,0.05)'); q.addColorStop(1, 'rgba(56,189,248,0)'); return q; })());
+      ctx.fill();
+      // the rays: two fine streaks a band, white-hot at the core, blue, then gone at the tip (as in the intro's burst)
+      ctx.beginPath();
+      for (i = 0; i < N; i++) for (var k2 = -1; k2 <= 1; k2 += 2) {
+        var aa = A[i] + k2 * 0.011, len = Math.hypot(T[i * 2], T[i * 2 + 1]) * (1 + 0.05 * k2 * Math.sin(t * 3.1 + i * 1.7)) * Ry;
+        ctx.moveTo(Math.cos(aa) * Ry * 0.05, -Math.sin(aa) * Ry * 0.05); ctx.lineTo(Math.cos(aa) * len, -Math.sin(aa) * len);
+      }
+      ctx.strokeStyle = s.cache.ray || (s.cache.ray = (function () { var q = ctx.createRadialGradient(0, 0, 0, 0, 0, Ry);
+        q.addColorStop(0, 'rgba(255,255,255,0.85)'); q.addColorStop(0.25, 'rgba(186,230,253,0.5)'); q.addColorStop(0.75, 'rgba(56,189,248,0.22)'); q.addColorStop(1, 'rgba(56,189,248,0)'); return q; })());
+      ctx.lineWidth = 0.9; ctx.stroke();
+      ctx.restore();
+      // the bright point: breathes with the bass, never a flood
+      var cr = 14 + 40 * Math.pow(s.bass, 1.5), cg = ctx.createRadialGradient(cx, cy, 0, cx, cy, cr);
+      cg.addColorStop(0, 'rgba(255,255,255,' + (0.45 + 0.45 * s.bass).toFixed(3) + ')'); cg.addColorStop(0.35, 'rgba(186,230,253,0.25)'); cg.addColorStop(1, 'rgba(56,189,248,0)');
+      ctx.fillStyle = cg; ctx.fillRect(cx - cr, cy - cr, cr * 2, cr);
+      // the expansion: particles flying outward
+      var spr = [sprite('255,255,255', dpr, 0.2), sprite('140,200,245', dpr, 0.2)];
+      for (p = 0; p < s.M; p++) {
+        if (s.life[p] <= 0) continue;
+        var f = 1 - s.age[p] / s.life[p], z = 5 + 4 * f, px = cx + Math.cos(s.pa[p]) * s.pr[p] * Rx, py = cy - Math.sin(s.pa[p]) * s.pr[p] * Ry;
+        ctx.globalAlpha = f * f * Math.min(1, s.age[p] / 0.06); ctx.drawImage(spr[s.kind[p]], px - z / 2, py - z / 2, z, z);
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) { s.v.set(a); s.heat.fill(0); s.life.fill(0); var b = 0; for (var i = 0; i < 7; i++) b += a[i] / 7; s.bass = b; }
+  };
+
+  // ---- Ideas from the independent Gemini 4 Carbon seat (docs/council/2026-12-05-spectrum-animation/gemini-position.md) ----
+  function ceil76(u) { return 0.76 * Math.tanh(1.3 * Math.pow(Math.max(0, u), 1.15)) / Math.tanh(1.3); }   // Carbon's anti-block ceiling (gentler knee than its 2.2, so the shape survives)
+  function mono(ctx, xs, ys, lead, rev) {       // Fritsch-Carlson monotone cubic through the band points: never overshoots
+    var n = N, d = mono.d || (mono.d = new Float32Array(N)), m = mono.m || (mono.m = new Float32Array(N)), i;
+    for (i = 0; i < n - 1; i++) d[i] = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]);
+    m[0] = d[0]; m[n - 1] = d[n - 2];
+    for (i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+    for (i = 0; i < n - 1; i++) {
+      if (d[i] === 0) { m[i] = 0; m[i + 1] = 0; continue; }
+      var a = m[i] / d[i], b = m[i + 1] / d[i], q = a * a + b * b;
+      if (q > 9) { var tq = 3 / Math.sqrt(q); m[i] = tq * a * d[i]; m[i + 1] = tq * b * d[i]; }
+    }
+    if (!rev) {
+      if (lead) ctx.moveTo(xs[0], ys[0]); else ctx.lineTo(xs[0], ys[0]);
+      for (i = 0; i < n - 1; i++) { var h3 = (xs[i + 1] - xs[i]) / 3; ctx.bezierCurveTo(xs[i] + h3, ys[i] + m[i] * h3, xs[i + 1] - h3, ys[i + 1] - m[i + 1] * h3, xs[i + 1], ys[i + 1]); }
+    } else {
+      ctx.lineTo(xs[n - 1], ys[n - 1]);
+      for (i = n - 1; i > 0; i--) { var g3 = (xs[i] - xs[i - 1]) / 3; ctx.bezierCurveTo(xs[i] - g3, ys[i] - m[i] * g3, xs[i - 1] + g3, ys[i - 1] + m[i - 1] * g3, xs[i - 1], ys[i - 1]); }
+    }
+  }
+  var REL_VEIL = new Float32Array(N);
+  for (var ri = 0; ri < N; ri++) REL_VEIL[ri] = 0.42 - 0.21 * ri / (N - 1);    // release 420 ms at 20 Hz to 210 ms at 20 kHz
+  STYLE.veil = {
+    // Carbon I1 "Horizon Veil": a live contour over a slow 2.4 s memory curve; a sail lights between them, blue to gold,
+    // only where the music rises above its recent memory (emergence, not loudness).
+    att: 0.045, rel: REL_VEIL,
+    init: function (s) { s.body = new Float32Array(N); },
+    step: function (s, t, dt) { follow(s.body, s.tgt, dt, 0.65, 2.4); },
+    draw: function (ctx, w, h, s) {
+      var xs = xsFor(w, s), yl = s.yl || (s.yl = new Float32Array(N)), yb = s.yb || (s.yb = new Float32Array(N)), i, sc = h - TOP - 2;
+      for (i = 0; i < N; i++) { yl[i] = h - 2 - ceil76(s.v[i]) * sc; yb[i] = h - 2 - ceil76(s.body[i]) * sc; }
+      // the memory: a calm silhouette, its mist gone before the floor
+      ctx.beginPath(); mono(ctx, xs, yb, true); ctx.lineTo(xs[N - 1], h); ctx.lineTo(xs[0], h); ctx.closePath();
+      ctx.fillStyle = s.cache.vb || (s.cache.vb = vgrad(ctx, TOP, h, [[0, 'rgba(86,180,212,0.12)'], [0.75, 'rgba(18,18,27,0.04)'], [0.93, 'rgba(10,10,15,0)']])); ctx.fill();
+      ctx.beginPath(); mono(ctx, xs, yb, true); ctx.strokeStyle = 'rgba(122,176,224,0.28)'; ctx.lineWidth = 1; ctx.stroke();
+      // the sail: between the two curves, lit only where live > memory, warming to gold as the gap grows
+      var sail = ctx.createLinearGradient(0, 0, w, 0), stroke = ctx.createLinearGradient(0, 0, w, 0);
+      for (i = 0; i < N; i++) {
+        var dlt = s.v[i] - s.body[i], q = Math.max(0, Math.min(1, dlt / 0.08)), on = dlt > 0.004 ? 1 : 0, edge = Math.min(1, Math.min(xs[i], w - xs[i]) / 12);
+        sail.addColorStop(xs[i] / w, 'rgba(' + Math.round(86 + 126 * q) + ',' + Math.round(180 - 20 * q) + ',' + Math.round(212 - 126 * q) + ',' + (on * (0.16 + 0.22 * q)).toFixed(3) + ')');
+        stroke.addColorStop(xs[i] / w, 'rgba(' + Math.round(86 + 146 * q) + ',' + Math.round(180 + 4 * q) + ',' + Math.round(212 - 103 * q) + ',' + (0.95 * edge).toFixed(3) + ')');
+      }
+      ctx.beginPath(); mono(ctx, xs, yl, true); mono(ctx, xs, yb, false, true); ctx.closePath(); ctx.fillStyle = sail; ctx.fill();
+      ctx.beginPath(); mono(ctx, xs, yl, true); ctx.strokeStyle = stroke; ctx.lineWidth = 1.5; ctx.lineJoin = 'round'; ctx.stroke();
+    },
+    still: function (s, a) { s.v.set(a); s.body.set(a); }
+  };
+  STYLE.reeds = {
+    // Carbon I2 "Suspended Filaments": 31 floating reeds of light; height = the slow tonal balance, length = transients;
+    // a gold pearl detaches when a band beats its recent peak, hovers, then settles and fades.
+    att: 0.038, rel: 0.19,
+    init: function (s) { s.el = new Float32Array(N); s.pk = new Float32Array(N); s.pearls = []; s.rng = 31; },
+    step: function (s, t, dt) {
+      follow(s.el, s.tgt, dt, 0.14, 0.52);
+      var kd = Math.exp(-dt / 1.5);
+      for (var i = 0; i < N; i++) {
+        if (s.v[i] > s.pk[i] + 0.06) s.pearls.push({ i: i, age: 0, base: s.v[i] - s.el[i] });
+        s.pk[i] = Math.max(s.v[i], s.pk[i] * kd + s.el[i] * (1 - kd));
+      }
+      for (var p = s.pearls.length - 1; p >= 0; p--) { s.pearls[p].age += dt; if (s.pearls[p].age > 1.06) s.pearls.splice(p, 1); }
+      if (s.pearls.length > 40) s.pearls.splice(0, s.pearls.length - 40);
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var xs = xsFor(w, s), i, reed = s.cache.reed, sc = h / 200;
+      if (!reed) {                                              // a tapered reed of light, drawn once
+        reed = s.cache.reed = document.createElement('canvas'); reed.width = Math.round(8 * dpr); reed.height = Math.round(64 * dpr);
+        var rc = reed.getContext('2d', { willReadFrequently: true }), gv = rc.createLinearGradient(0, 0, 0, reed.height);
+        gv.addColorStop(0, 'rgba(122,176,224,0)'); gv.addColorStop(0.3, 'rgba(150,200,240,0.95)'); gv.addColorStop(0.5, 'rgba(190,225,250,1)'); gv.addColorStop(0.7, 'rgba(150,200,240,0.95)'); gv.addColorStop(1, 'rgba(122,176,224,0)');
+        rc.fillStyle = gv; rc.fillRect(reed.width * 0.32, 0, reed.width * 0.36, reed.height);
+        rc.globalAlpha = 0.18; rc.fillRect(0, 0, reed.width, reed.height);
+      }
+      var gold = sprite('232,184,109', dpr, 0.22);
+      for (i = 0; i < N; i++) {
+        var yc = h - 0.175 * h - s.el[i] * 0.65 * h, crest = Math.max(0, s.v[i] - s.el[i]), len = Math.max(5, Math.min(38, 5 + crest * 420)) * sc;
+        ctx.globalAlpha = 0.55 + 0.45 * Math.min(1, crest * 8);
+        ctx.drawImage(reed, xs[i] - 4, yc - len / 2 - 2, 8, len + 4);
+      }
+      for (var p = 0; p < s.pearls.length; p++) {
+        var pr = s.pearls[p], ii = pr.i, y0 = h - 0.175 * h - s.el[ii] * 0.65 * h - (Math.min(38, 5 + Math.max(0, pr.base) * 420) * sc) / 2 - 9 * sc;
+        var fall = pr.age < 0.16 ? 0 : (pr.age - 0.16) * (pr.age - 0.16) * 28 * sc, f = pr.age < 0.16 ? 1 : Math.max(0, 1 - (pr.age - 0.16) / 0.9);
+        ctx.globalAlpha = 0.9 * f; ctx.drawImage(gold, xs[ii] - 6, y0 + fall - 6, 12, 12);
+      }
+      ctx.globalAlpha = 1;
+    },
+    still: function (s, a) { s.v.set(a); s.el.set(a); s.pearls = []; }
+  };
+  STYLE.weave = {
+    // Carbon I4 "Timbral Weave": ten octave threads (low at the bottom) drift left at a steady pace, the last ~8 s of
+    // timbre woven across the slot; brightness and thickness = level, gold knots = fresh attacks. Nothing moves up or down.
+    att: 0.04, rel: 0.22, history: 8.5,
+    init: function (s) { s.sl = new Float32Array(N); s.px = 0; },
+    step: function (s, t, dt) { follow(s.sl, s.tgt, dt, 0.4, 1.2); },
+    draw: function (ctx, w, h, s, t, dpr, pal, dt) {
+      var ring = s.cache.ring, rc, K = h >= 120 ? 10 : 7, lane = (h - 8) / K, k, W = Math.round(w), H = Math.round(h);
+      if (!ring) { ring = s.cache.ring = document.createElement('canvas'); ring.width = W; ring.height = H; s.cache.rc = ring.getContext('2d', { willReadFrequently: !!s.cpu }); s.wx = 0; }
+      rc = s.cache.rc;
+      s.px += s.stillFill && !s.filled ? W : (dt || 0) * 65;  // 65 px a second, whatever the frame rate (a still fills the width once)
+      s.filled = true;
+      while (s.px >= 1) {
+        s.px -= 1; s.wx = (s.wx + 1) % W; rc.clearRect(s.wx, 0, 1, H);
+        for (k = 0; k < K; k++) {
+          var c = Math.round(2 + k * (28 / (K - 1))), lv = 0.25 * s.v[Math.max(0, c - 1)] + 0.5 * s.v[c] + 0.25 * s.v[Math.min(N - 1, c + 1)];
+          var sl = 0.25 * s.sl[Math.max(0, c - 1)] + 0.5 * s.sl[c] + 0.25 * s.sl[Math.min(N - 1, c + 1)], hot = Math.max(0, Math.min(1, (lv - sl) / 0.1));
+          var e = Math.max(0, (lv - 0.25) / 0.7), th = Math.min(lane * 0.5, 2 + 5 * e * lane / 18), yc = H - 4 - (k + 0.5) * lane;
+          rc.fillStyle = 'rgba(' + Math.round(86 + 146 * hot) + ',' + Math.round(180 + 4 * hot) + ',' + Math.round(212 - 103 * hot) + ',' + (0.03 + 0.7 * Math.pow(e, 1.5)).toFixed(3) + ')';
+          rc.fillRect(s.wx, yc - th / 2, 1, th);
+        }
+      }
+      var a = (s.wx + 1) % W;                                   // unwrap: oldest at the left, now at the right
+      if (a < W) ctx.drawImage(ring, a, 0, W - a, H, 0, 0, W - a, H);
+      if (a > 0) ctx.drawImage(ring, 0, 0, a, H, W - a, 0, a, H);
+      ctx.fillStyle = s.cache.wv || (s.cache.wv = (function () { var q = ctx.createLinearGradient(0, 0, w * 0.3, 0); q.addColorStop(0, 'rgba(10,10,15,1)'); q.addColorStop(1, 'rgba(10,10,15,0)'); return q; })());
+      ctx.fillRect(0, 0, w * 0.3, h);
+    },
+    still: function (s, a) {
+      s.v.set(a); s.sl.set(a); s.stillFill = true;
+    }
+  };
+
+  // ---- Carbon round 2 (the owner's themes): docs/council/2026-12-05-spectrum-animation/gemini-round-2.md ----
+  function starfield(s, w, h, dpr, n, wash) {    // cached deep-space backdrop: a faint navy wash and still pinpoint stars
+    var c = s.cache.sky;
+    if (c) return c;
+    c = s.cache.sky = document.createElement('canvas'); c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+    var x = c.getContext('2d', { willReadFrequently: true }), q = { rng: 2024 }, i; x.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (wash) { var g = x.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2); g.addColorStop(0, 'rgba(13,21,40,0.42)'); g.addColorStop(1, 'rgba(13,21,40,0)'); x.save(); x.translate(w / 2, h / 2); x.scale(1, h / w * 1.4); x.translate(-w / 2, -h / 2); x.fillStyle = g; x.fillRect(0, 0, w, h); x.restore(); }
+    for (i = 0; i < n; i++) { x.fillStyle = 'rgba(200,225,255,' + (0.06 + rnd(q) * 0.16).toFixed(2) + ')'; x.fillRect(w * (0.06 + 0.88 * rnd(q)), h * (0.08 + 0.84 * rnd(q)), 1.1, 1.1); }
+    return c;
+  }
+  function alphaGrad(ctx, w, xs, rgb, al) {     // a horizontal stroke colour whose alpha follows each band
+    var g = ctx.createLinearGradient(0, 0, w, 0);
+    for (var i = 0; i < N; i++) g.addColorStop(xs[i] / w, 'rgba(' + rgb + ',' + Math.max(0, Math.min(1, al[i])).toFixed(3) + ')');
+    return g;
+  }
+  STYLE.braid = {
+    // Carbon I8 "Nebula Braid": four plasma ribbons, each a real time scale of the same 31 bands (live, 0.7 s body,
+    // 2.1 s tail, and a white crest filament), braid over and under each other; where two cross on a busy band a
+    // white-hot star flares, as in the intro's frames 4-7. Silent bands dissolve into deep space.
+    att: 0.042, rel: 0.24,
+    init: function (s) { s.b2 = new Float32Array(N); s.b3 = new Float32Array(N); s.b4 = new Float32Array(N); s.pin = new Float32Array(N); },
+    step: function (s, t, dt) {
+      follow(s.b2, s.tgt, dt, 0.14, 0.68); follow(s.b3, s.tgt, dt, 0.45, 2.1); follow(s.b4, s.tgt, dt, 0.028, 0.16);
+    },
+    draw: function (ctx, w, h, s, t, dpr, pal, dt) {
+      var xs = xsFor(w, s), sc = h - TOP - 2, i, Y = s.Y || (s.Y = new Float32Array(N)), y2 = s.y2 || (s.y2 = new Float32Array(N)), y3 = s.y3 || (s.y3 = new Float32Array(N)), y4 = s.y4 || (s.y4 = new Float32Array(N));
+      var a1 = s.a1 || (s.a1 = new Float32Array(N)), a4 = s.a4 || (s.a4 = new Float32Array(N)), hs = h / 200;
+      ctx.drawImage(starfield(s, w, h, dpr, 20, true), 0, 0, w, h);
+      for (i = 0; i < N; i++) {
+        var p = Math.cos(Math.PI * i / 4.5), p3 = -Math.cos(Math.PI * i / 4.5 + 0.9), live = s.v[i];
+        Y[i] = h - 4 - ceil76(live) * sc;
+        y2[i] = Y[i] + p * ((s.b2[i] - live) * sc * 1.2 + 10 * hs);
+        y3[i] = Y[i] + p3 * ((s.b3[i] - live) * sc + 13 * hs);
+        var crest = Math.max(0, s.b4[i] - s.b2[i]);
+        y4[i] = Y[i] - 2 - crest * sc * 0.4; a4[i] = Math.min(1, Math.max(0, (crest - 0.04) / 0.08));
+        a1[i] = Math.max(0, Math.min(1, (live - 0.28) / 0.3));
+        var near = Math.abs(Y[i] - y2[i]) < 2 * hs && live > 0.64 ? 1 : 0, k = near > s.pin[i] ? 1 - Math.exp(-(dt || 0) / 0.035) : 1 - Math.exp(-(dt || 0) / 0.42);
+        s.pin[i] += (near - s.pin[i]) * k;
+      }
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      var a2 = s.a2 || (s.a2 = new Float32Array(N));
+      for (i = 0; i < N; i++) a2[i] = a1[i] * 0.16;
+      ctx.beginPath(); mono(ctx, xs, y3, true); ctx.strokeStyle = alphaGrad(ctx, w, xs, '139,92,246', a2); ctx.lineWidth = 6 * hs + 1; ctx.stroke();      // violet tail
+      for (i = 0; i < N; i++) a2[i] = a1[i] * 0.10;
+      ctx.beginPath(); mono(ctx, xs, Y, true); mono(ctx, xs, y2, false, true); ctx.closePath(); ctx.fillStyle = alphaGrad(ctx, w, xs, '56,189,248', a2); ctx.fill();   // sheer veil between live and body
+      for (i = 0; i < N; i++) a2[i] = a1[i] * 0.22;
+      ctx.beginPath(); mono(ctx, xs, y2, true); ctx.strokeStyle = alphaGrad(ctx, w, xs, '45,212,191', a2); ctx.lineWidth = 4 * hs; ctx.stroke();                     // teal body
+      ctx.beginPath(); mono(ctx, xs, Y, true);
+      for (i = 0; i < N; i++) a2[i] = a1[i] * 0.12;
+      ctx.strokeStyle = alphaGrad(ctx, w, xs, '56,189,248', a2); ctx.lineWidth = 9 * hs; ctx.stroke();                                                         // live bloom
+      for (i = 0; i < N; i++) a2[i] = 0.12 + a1[i] * 0.83;
+      ctx.strokeStyle = alphaGrad(ctx, w, xs, '56,189,248', a2); ctx.lineWidth = 1.8; ctx.stroke();                                                            // live neon
+      ctx.beginPath(); mono(ctx, xs, y4, true); ctx.strokeStyle = alphaGrad(ctx, w, xs, '224,242,254', a4); ctx.lineWidth = 1; ctx.stroke();                   // white crest filament
+      var star = sprite('230,245,255', dpr, 0.12), z = 16 * Math.max(0.65, hs);
+      ctx.globalCompositeOperation = 'lighter';
+      for (i = 0; i < N; i++) if (s.pin[i] > 0.03) {                                                                                                         // star-pinches
+        ctx.globalAlpha = s.pin[i] * 0.9; ctx.drawImage(star, xs[i] - z / 2, (Y[i] + y2[i]) / 2 - z / 2, z, z);
+        ctx.globalAlpha = s.pin[i] * 0.35; ctx.fillStyle = '#9fd0ff'; ctx.fillRect(xs[i] - z * 0.55, (Y[i] + y2[i]) / 2 - 0.5, z * 1.1, 1); ctx.fillRect(xs[i] - 0.5, (Y[i] + y2[i]) / 2 - z * 0.4, 1, z * 0.8);
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) { s.v.set(a); s.b2.set(a); s.b3.set(a); s.b4.set(a); s.pin.fill(0); }
+  };
+  STYLE.vaults = {
+    // Carbon I5 "Overtone Vaults": glowing arches bridge the spectrum's peaks (a fundamental to its overtones), drawn
+    // like the banner (bloom, #38bdf8 neon, white core). Between beats they are smooth glass; on a hit only the struck
+    // arch crackles, leaves a #9fd0ff ghost and throws two tiny apex arcs.
+    att: 0.042, rel: 0.325,
+    init: function (s) { s.sl = new Float32Array(N); s.pv = new Float32Array(N); s.arches = {}; s.k2 = -1; s.rng = 555; s.jt = 0; s.seed = 1; s.ghosts = []; },
+    step: function (s, t, dt) {
+      follow(s.sl, s.tgt, dt, 0.3, 1.0); follow(s.pv, s.tgt, dt, 0.18, 0.6);
+      var i, key;
+      if (s.k !== s.k2) {                                         // each host update: up to six peaks, joined neighbour to neighbour
+        s.k2 = s.k; var pk = [];
+        for (i = 1; i < N - 1; i++) if (s.pv[i] >= s.pv[i - 1] && s.pv[i] >= s.pv[i + 1] && s.pv[i] > 0.3) pk.push(i);
+        for (key in s.arches) if (s.arches[key].on) { var o = s.arches[key]; [o.a, o.b].forEach(function (e) { if (pk.indexOf(e) < 0 && pk.indexOf(e - 1) < 0 && pk.indexOf(e + 1) < 0 && s.pv[e] > 0.3) pk.push(e); }); }
+        pk.sort(function (a, b) { return s.pv[b] - s.pv[a]; });
+        var keep = [];                                            // strongest first, at least 4 bands apart, so arches span the spectrum
+        pk.forEach(function (e) { if (keep.length < 6 && keep.every(function (q) { return Math.abs(q - e) >= 4; })) keep.push(e); });
+        pk = keep.sort(function (a, b) { return a - b; });
+        var want = {};
+        for (i = 0; i < pk.length - 1; i++) want[pk[i] + '-' + pk[i + 1]] = [pk[i], pk[i + 1]];
+        for (key in want) if (!s.arches[key]) s.arches[key] = { a: want[key][0], b: want[key][1], al: 0 };
+        for (key in s.arches) s.arches[key].on = !!want[key];
+      }
+      var kf = 1 - Math.exp(-dt / 0.25);
+      for (key in s.arches) { var A = s.arches[key]; A.al += ((A.on ? 1 : 0) - A.al) * kf; if (!A.on && A.al < 0.02) delete s.arches[key]; }
+      s.jt += dt; if (s.jt >= 0.045) { s.jt = 0; s.seed = Math.floor(rnd(s) * 4e9); }          // the crackle re-seeds ~22 times a second
+      for (var g = s.ghosts.length - 1; g >= 0; g--) { s.ghosts[g].age += dt; if (s.ghosts[g].age > 0.6) s.ghosts.splice(g, 1); }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var xs = xsFor(w, s), sc = (h - TOP - 2) * 0.74, key, j, hs = h / 200;
+      function foot(x) { var u = 2 * x / w - 1; return h - 10 * hs - 6 * hs * (1 - u * u); }
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      for (key in s.arches) {
+        var A = s.arches[key], x0 = xs[A.a], x1 = xs[A.b], f0 = foot(x0), f1 = foot(x1);
+        var apex = Math.sqrt(Math.max(0, s.v[A.a]) * Math.max(0, s.v[A.b])) * sc * Math.min(1, 0.3 + (x1 - x0) / (w * 0.45));
+        var tr = Math.max(0, Math.max(s.v[A.a] - s.sl[A.a], s.v[A.b] - s.sl[A.b]) - 0.067), sig = Math.min(14, tr * 160) * hs;
+        var cx = (x0 + x1) / 2, cy = (f0 + f1) / 2 - 2 * apex, st = { rng: s.seed + A.a * 31 + A.b }, P = [];
+        for (j = 0; j <= 8; j++) {                               // the arch as 8 segments; displaced only on a beat
+          var u = j / 8, x = (1 - u) * (1 - u) * x0 + 2 * u * (1 - u) * cx + u * u * x1, y = (1 - u) * (1 - u) * f0 + 2 * u * (1 - u) * cy + u * u * f1;
+          if (j > 0 && j < 8 && sig > 0) { y += (rnd(st) - 0.5) * sig; x += (rnd(st) - 0.5) * sig * 0.4; }
+          P.push(x, y);
+        }
+        var path = new Path2D(); path.moveTo(P[0], P[1]); for (j = 2; j < P.length; j += 2) path.lineTo(P[j], P[j + 1]);
+        var en = Math.sqrt(s.v[A.a] * s.v[A.b]);
+        ctx.globalAlpha = A.al;
+        ctx.strokeStyle = 'rgba(56,189,248,0.12)'; ctx.lineWidth = 11 * hs; ctx.stroke(path);                         // bloom
+        ctx.strokeStyle = 'rgba(56,189,248,' + (0.35 + 0.55 * en).toFixed(3) + ')'; ctx.lineWidth = 2; ctx.stroke(path);   // neon
+        if (sig > 0.5) { ctx.strokeStyle = 'rgba(255,255,255,0.92)'; ctx.lineWidth = 1; ctx.stroke(path); }     // white core only on a struck arch
+        ctx.globalAlpha = 1;
+        if (tr > 0.135 && A.al > 0.8 && s.ghosts.length < 6 && rnd(s) < 0.3) s.ghosts.push({ P: P.slice(), age: 0, ax: cx, ay: (f0 + f1) / 2 - apex, seed: Math.floor(rnd(s) * 4e9) });
+      }
+      for (var g = 0; g < s.ghosts.length; g++) {                                                                    // ghost copy + apex micro-arcs
+        var G = s.ghosts[g], fa = Math.pow(0.95, G.age * 60);
+        ctx.beginPath(); ctx.moveTo(G.P[0] + 2, G.P[1] - 3); for (j = 2; j < G.P.length; j += 2) ctx.lineTo(G.P[j] + 2, G.P[j + 1] - 3);
+        ctx.strokeStyle = 'rgba(159,208,255,' + (0.38 * fa).toFixed(3) + ')'; ctx.lineWidth = 1; ctx.stroke();
+        ctx.beginPath(); bolt(ctx, G.ax, G.ay, G.ax - 7, G.ay - 11 * hs, 5, G.seed); bolt(ctx, G.ax, G.ay, G.ax + 8, G.ay - 9 * hs, 5, G.seed + 7);
+        ctx.strokeStyle = 'rgba(224,242,254,' + (0.8 * fa).toFixed(3) + ')'; ctx.stroke();
+      }
+      ctx.fillStyle = 'rgba(159,208,255,0.38)';                                                                      // anchor seeds at the feet
+      for (key in s.arches) { var B = s.arches[key]; ctx.globalAlpha = B.al; ctx.beginPath(); ctx.arc(xs[B.a], foot(xs[B.a]), 1.5, 0, 6.2832); ctx.arc(xs[B.b], foot(xs[B.b]), 1.5, 0, 6.2832); ctx.fill(); }
+      ctx.globalAlpha = 1;
+    },
+    still: function (s, a) {
+      s.v.set(a); s.sl.set(a); s.pv.set(a); s.arches = {}; s.ghosts = []; s.k = 0; s.k2 = -1;
+      STYLE.vaults.step(s, 0, 1 / 60); for (var key in s.arches) s.arches[key].al = 1;
+    }
+  };
+  STYLE.corona = {
+    // Carbon I7 "Singularity Corona": a plasma ring seen at a grazing tilt (a wide ellipse) around a white-hot point;
+    // bass at the near side, treble at the far side, the bands as frayed coronal flames; sparks fly off on attacks
+    // and cool from white through blue to violet.
+    att: 0.045, rel: 0.34,
+    init: function (s) { s.o = new Float32Array(N); s.bass = 0; s.sp = []; s.rng = 7070; },
+    step: function (s, t, dt) {
+      follow(s.o, s.tgt, dt, 0.1, 0.78);
+      var b = 0, i; for (i = 0; i < 6; i++) b += s.v[i] / 6;
+      s.bass += (b - s.bass) * (1 - Math.exp(-dt / (b > s.bass ? 0.05 : 0.45)));
+      for (i = 0; i < N; i++) if (s.v[i] - s.o[i] > 0.07 && rnd(s) < dt * 5 && s.sp.length < 24) s.sp.push({ i: i, side: rnd(s) < 0.5 ? -1 : 1, age: 0, life: 1.5, v: 22 + rnd(s) * 16 });
+      for (var p = s.sp.length - 1; p >= 0; p--) { s.sp[p].age += dt; if (s.sp[p].age > s.sp[p].life) s.sp.splice(p, 1); }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var cx = w / 2, cy = h * 0.5, rx = w * 0.36, ry = Math.max(14, h * 0.27), fl = Math.min(ry * 0.9, h * 0.2), M = 62, j, i;
+      ctx.drawImage(starfield(s, w, h, dpr, 18, true), 0, 0, w, h);
+      function band(j) { var u = j / (M / 2); return u <= 1 ? u : 2 - u; }        // j around the ring -> 0 (near, bass) .. 1 (far, treble)
+      function ring(vals, scale, jag) {
+        var P = [];
+        for (j = 0; j < M; j++) {
+          var th = Math.PI / 2 + 2 * Math.PI * j / M + 0.21 * Math.sin(2 * Math.PI * j / M) + 0.06 * t, b = band(j) * (N - 1), i0 = Math.floor(b), fr = b - i0;
+          var v = vals[i0] * (1 - fr) + vals[Math.min(N - 1, i0 + 1)] * fr, f = Math.pow(Math.max(0, v - 0.2), 1.4) * fl * scale + jag * Math.sin(j * 7.3 + t * 2.1) * v;
+          P.push(cx + Math.cos(th) * (rx + f), cy + Math.sin(th) * (ry + f * 0.55));
+        }
+        return P;
+      }
+      function path(P) { ctx.beginPath(); ctx.moveTo(P[0], P[1]); for (j = 2; j < P.length; j += 2) ctx.lineTo(P[j], P[j + 1]); ctx.closePath(); }
+      ctx.globalCompositeOperation = 'lighter'; ctx.lineJoin = 'round';
+      var O = ring(s.o, 1.25, 3.5);                                                   // the outer teal/violet veil
+      path(O); ctx.strokeStyle = 'rgba(45,212,191,0.16)'; ctx.lineWidth = 6; ctx.stroke(); ctx.strokeStyle = 'rgba(124,106,230,0.14)'; ctx.lineWidth = 2; ctx.stroke();
+      var R = ring(s.v, 1, 2.2);                                                      // the corona: bloom, rim, hot inner edge
+      path(R); ctx.strokeStyle = 'rgba(56,189,248,0.13)'; ctx.lineWidth = 9; ctx.stroke();
+      ctx.strokeStyle = 'rgba(86,180,212,0.85)'; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.strokeStyle = 'rgba(224,242,254,0.35)'; ctx.lineWidth = 0.8; ctx.stroke();
+      var hr = 8 + 14 * Math.min(1, s.bass * 1.2), cg = ctx.createRadialGradient(cx, cy, 0, cx, cy, hr);   // the singularity
+      cg.addColorStop(0, 'rgba(255,255,255,0.95)'); cg.addColorStop(0.18, 'rgba(224,242,254,0.6)'); cg.addColorStop(0.5, 'rgba(56,189,248,0.18)'); cg.addColorStop(1, 'rgba(13,21,40,0)');
+      ctx.fillStyle = cg; ctx.fillRect(cx - hr, cy - hr, hr * 2, hr * 2);
+      for (var p = 0; p < s.sp.length; p++) {                                         // ejecta, cooling white -> blue -> violet
+        var S = s.sp[p], q = S.age / S.life, u = S.i / (N - 1), th = Math.PI / 2 + S.side * Math.PI * u + 0.06 * t, d = 1 + (S.v * S.age + fl * 0.8) / ry;
+        var col = q < 0.3 ? '255,255,255' : (q < 0.65 ? '56,189,248' : '124,106,230');
+        ctx.fillStyle = 'rgba(' + col + ',' + (1 - q).toFixed(3) + ')'; ctx.fillRect(cx + Math.cos(th) * rx * d - 0.75, cy + Math.sin(th) * ry * d - 0.75, 1.6, 1.6);
+      }
+      ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) { s.v.set(a); s.o.set(a); s.sp = []; var b = 0; for (var i = 0; i < 6; i++) b += a[i] / 6; s.bass = b; }
+  };
+
+  // ---- F2 "Charged embers" (owner 2026-12-05: "i like embers ... another variant that is a bit more electrifying") ----
+  STYLE.charged = {
+    // Embers, charged with the banner's electricity. On steady music it IS Embers (motes drift up from the outline:
+    // slow gold bass, quick blue treble). Where a band jumps: sparks SNAP up and settle, a short forked arc joins each
+    // new spark to the outline for an instant, nearby fresh sparks discharge into each other, and the outline flickers
+    // blue-white there. Carbon's round-2 advice folded in: white-hot cores only on the strongest hits, pale-blue ghosts.
+    att: 0.04, rel: 0.30,
+    init: function (s) {
+      STYLE.embers.init(s);
+      var M = s.M; s.hot = new Uint8Array(M); s.ox = new Float32Array(M); s.oy = new Float32Array(M); s.sd = new Uint32Array(M);
+      s.prev = new Float32Array(N); s.heat = new Float32Array(N); s.hacc = new Float32Array(N); s.jit = new Float32Array(N * 3); s.jt = 0; s.ghost = []; s.rng = 9191;
+    },
+    step: function (s, t, dt) {
+      rises(s, dt, 0.08);
+      var i, p, lo, v, kd = Math.exp(-dt / 0.12);
+      for (i = 0; i < N; i++) {
+        v = s.v[i]; lo = i / (N - 1);
+        s.acc[i] += dt * 13 * v * v * v * (0.6 + 0.8 * lo);                 // the calm trickle: exactly as Embers
+        while (s.acc[i] >= 1) {
+          s.acc[i] -= 1; p = s.next; s.next = (s.next + 1) % s.M;
+          s.px[p] = (i + 0.5 + (rnd(s) - 0.5) * 0.8) / N; s.py[p] = v + (rnd(s) - 0.5) * 0.02;
+          s.vy[p] = (0.10 + 0.18 * v) * (0.55 + 0.65 * lo); s.vx[p] = (rnd(s) - 0.5) * 0.012;
+          s.age[p] = 0; s.life[p] = 0.9 + rnd(s) * 1.1; s.sz[p] = 2.7 - 1.5 * lo; s.kind[p] = lo < 0.38 ? 0 : (lo < 0.68 ? 1 : 2); s.hot[p] = 0;
+        }
+        s.hacc[i] += dt * 10 * Math.pow(s.heat[i], 1.6);                    // charged sparks, only where the band jumps
+        while (s.hacc[i] >= 1) {
+          s.hacc[i] -= 1; p = s.next; s.next = (s.next + 1) % s.M;
+          s.px[p] = s.ox[p] = (i + 0.5 + (rnd(s) - 0.5) * 0.6) / N; s.py[p] = s.oy[p] = v;
+          s.vy[p] = (0.9 + 0.9 * s.heat[i]) * (0.55 + 0.65 * lo); s.vx[p] = (rnd(s) - 0.5) * 0.05;
+          s.age[p] = 0; s.life[p] = 0.45 + rnd(s) * 0.45; s.sz[p] = 2.2 - 1.0 * lo; s.kind[p] = lo < 0.38 ? 0 : (lo < 0.68 ? 1 : 2);
+          s.hot[p] = s.heat[i] > 0.8 ? 2 : 1; s.sd[p] = Math.floor(rnd(s) * 4e9);
+        }
+        if (s.heat[i] > 0.85 && rnd(s) < dt * 3 && s.ghost.length < 4) s.ghost.push({ i: i, age: 0, seed: Math.floor(rnd(s) * 4e9) });
+      }
+      for (p = 0; p < s.M; p++) {
+        if (s.life[p] <= 0) continue;
+        s.age[p] += dt;
+        if (s.age[p] >= s.life[p]) { s.life[p] = 0; continue; }
+        if (s.hot[p]) s.vy[p] = Math.max(0.12, s.vy[p] * kd);                // snap up, then settle into a drift
+        s.px[p] += s.vx[p] * dt; s.py[p] += s.vy[p] * dt;
+      }
+      s.jt += dt; if (s.jt >= 0.05) { s.jt = 0; for (i = 0; i < s.jit.length; i++) s.jit[i] = rnd(s) - 0.5; }   // crackle re-seeds 20 times a second
+      for (var g = s.ghost.length - 1; g >= 0; g--) { s.ghost[g].age += dt; if (s.ghost[g].age > 0.33) s.ghost.splice(g, 1); }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      STYLE.embers.draw(ctx, w, h, s, t, dpr);                               // the Embers picture underneath, unchanged
+      var xs = xsFor(w, s), i, k, p;
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      // 1. the outline flickers blue-white only where a band is jumping (as the banner's wire does on a beat)
+      var seg = new Path2D(), core = new Path2D(), any = false;
+      for (i = 0; i < N; i++) {
+        var q = s.heat[i]; if (q < 0.42) continue;
+        any = true;
+        var xa = i ? (xs[i - 1] + xs[i]) / 2 : 0, xb = i < N - 1 ? (xs[i] + xs[i + 1]) / 2 : w, ya = yOf(i ? (s.v[i - 1] + s.v[i]) / 2 : s.v[0], h), yb = yOf(i < N - 1 ? (s.v[i] + s.v[i + 1]) / 2 : s.v[N - 1], h), ym = yOf(s.v[i], h), amp = 8 * q;
+        var path = q > 0.8 ? core : seg;
+        [seg, path === core ? core : null].forEach(function (pp) {
+          if (!pp) return;
+          pp.moveTo(xa, ya); pp.lineTo((xa + xs[i]) / 2, (ya + ym) / 2 + s.jit[i * 3] * amp); pp.lineTo(xs[i], ym + s.jit[i * 3 + 1] * amp);
+          pp.lineTo((xs[i] + xb) / 2, (ym + yb) / 2 + s.jit[i * 3 + 2] * amp); pp.lineTo(xb, yb);
+        });
+      }
+      if (any) {
+        ctx.strokeStyle = 'rgba(56,189,248,0.14)'; ctx.lineWidth = 6; ctx.stroke(seg);
+        ctx.strokeStyle = 'rgba(56,189,248,0.85)'; ctx.lineWidth = 1.2; ctx.stroke(seg);
+        ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 0.9; ctx.stroke(core);       // white core: strongest hits only
+      }
+      // 2. a short forked arc joins each new charged spark to the outline, for an instant
+      var arcs = new Path2D(), arcsHot = new Path2D(), young = [];
+      for (p = 0; p < s.M; p++) {
+        if (s.life[p] <= 0 || !s.hot[p]) continue;
+        var x1 = s.px[p] * w, y1 = yOf(s.py[p], h);
+        if (s.age[p] < 0.09) {
+          var x0 = s.ox[p] * w, y0 = yOf(s.oy[p], h), L = Math.hypot(x1 - x0, y1 - y0);
+          if (L > 3) { var tmp = new Path2D(); var c2 = { moveTo: tmp.moveTo.bind(tmp), lineTo: tmp.lineTo.bind(tmp) }; bolt(c2, x0, y0, x1, y1, Math.min(10, L * 0.5), s.sd[p]); (s.hot[p] === 2 ? arcsHot : arcs).addPath(tmp); }
+        }
+        if (s.age[p] < 0.16) young.push(p);
+      }
+      // 3. nearby fresh sparks discharge into each other (at most six arcs)
+      var n = 0;
+      for (i = 0; i < young.length && n < 6; i++) for (k = i + 1; k < young.length && n < 6; k++) {
+        var a = young[i], b = young[k], ax = s.px[a] * w, ay = yOf(s.py[a], h), bx = s.px[b] * w, by = yOf(s.py[b], h), d = Math.hypot(ax - bx, ay - by);
+        if (d > 6 && d < 30) { var tp = new Path2D(); var c3 = { moveTo: tp.moveTo.bind(tp), lineTo: tp.lineTo.bind(tp) }; bolt(c3, ax, ay, bx, by, d * 0.45, s.sd[a] ^ s.sd[b]); arcs.addPath(tp); n++; }
+      }
+      ctx.strokeStyle = 'rgba(56,189,248,0.16)'; ctx.lineWidth = 4; ctx.stroke(arcs); ctx.stroke(arcsHot);
+      ctx.strokeStyle = 'rgba(186,230,253,0.85)'; ctx.lineWidth = 1; ctx.stroke(arcs); ctx.stroke(arcsHot);
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)'; ctx.lineWidth = 0.8; ctx.stroke(arcsHot);
+      // 4. a pale-blue ghost of the struck stretch of outline on heavy hits (the banner's flash ghost; Carbon's I5 echo)
+      for (var g = 0; g < s.ghost.length; g++) {
+        var G = s.ghost[g], gi = G.i, lo2 = Math.max(0, gi - 1), hi2 = Math.min(N - 1, gi + 1);
+        ctx.beginPath(); ctx.moveTo(xs[lo2] + 2, yOf(s.v[lo2], h) - 3); ctx.lineTo(xs[gi] + 2, yOf(s.v[gi], h) - 3); ctx.lineTo(xs[hi2] + 2, yOf(s.v[hi2], h) - 3);
+        ctx.strokeStyle = 'rgba(159,208,255,' + (0.38 * (1 - G.age / 0.33)).toFixed(3) + ')'; ctx.lineWidth = 1; ctx.stroke();
+      }
+      // 5. charged sparks are crisper and brighter than the floating motes
+      var crisp = sprite('225,240,255', dpr, 0.1);
+      ctx.globalCompositeOperation = 'lighter';
+      for (p = 0; p < s.M; p++) {
+        if (s.life[p] <= 0 || !s.hot[p]) continue;
+        var f = 1 - s.age[p] / s.life[p], z = 7 * (0.6 + 0.4 * f);
+        ctx.globalAlpha = f * (s.hot[p] === 2 ? 1 : 0.75); ctx.drawImage(crisp, s.px[p] * w - z / 2, yOf(s.py[p], h) - z / 2, z, z);
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) { STYLE.embers.still(s, a); s.heat.fill(0); s.hot.fill(0); s.ghost = []; }
+  };
+
+  // ---- Owner follow-ups, 2026-12-05: Satin + Embers, a richer Live wire, a clearer Nova ----
+  STYLE.satinembers = {
+    // A2 "Satin embers": Satin bars (slim blue bars, gold caps that wait then drift down) with embers rising from the
+    // bar tops where the music rises: slow gold motes for the bass, quick blue sparks for the treble. A thin trickle
+    // on steady music; most embers come from bands that are rising.
+    att: 0.035, rel: 0.30,
+    init: function (s) { peakState(s); STYLE.embers.init(s); s.prev = new Float32Array(N); s.heat = new Float32Array(N); s.rng = 3131; },
+    step: function (s, t, dt) {
+      peaks(s, dt, 0.75, 0.42); rises(s, dt, 0.08);
+      var i, p;
+      for (i = 0; i < N; i++) {
+        var v = s.v[i], lo = i / (N - 1);
+        s.acc[i] += dt * (4 * v * v * v * (0.6 + 0.8 * lo) + 9 * Math.pow(s.heat[i], 1.5));
+        while (s.acc[i] >= 1) {
+          s.acc[i] -= 1; p = s.next; s.next = (s.next + 1) % s.M;
+          s.px[p] = (i + 0.5 + (rnd(s) - 0.5) * 0.45) / N; s.py[p] = v + 0.01;
+          s.vy[p] = (0.10 + 0.18 * v) * (0.55 + 0.65 * lo); s.vx[p] = (rnd(s) - 0.5) * 0.01;
+          s.age[p] = 0; s.life[p] = 0.8 + rnd(s) * 1.0; s.sz[p] = 2.6 - 1.4 * lo; s.kind[p] = lo < 0.38 ? 0 : (lo < 0.68 ? 1 : 2);
+        }
+      }
+      for (p = 0; p < s.M; p++) { if (s.life[p] <= 0) continue; s.age[p] += dt; if (s.age[p] >= s.life[p]) { s.life[p] = 0; continue; } s.px[p] += s.vx[p] * dt; s.py[p] += s.vy[p] * dt; }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      STYLE.satin.draw(ctx, w, h, s, t, dpr);                  // the bars and their gold caps, exactly as Satin bars
+      var spr = [sprite('236,190,112', dpr, 0.2), sprite('246,228,196', dpr, 0.2), sprite('140,196,236', dpr, 0.2)], p;
+      ctx.globalCompositeOperation = 'lighter';
+      for (p = 0; p < s.M; p++) {
+        if (s.life[p] <= 0) continue;
+        var q = 1 - s.age[p] / s.life[p], a = q * q * Math.min(1, s.age[p] / 0.08), z = s.sz[p] * 3.6 * (0.7 + 0.3 * q);
+        ctx.globalAlpha = a; ctx.drawImage(spr[s.kind[p]], s.px[p] * w - z / 2, yOf(s.py[p], h) - z / 2 - 4, z, z);
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) { STYLE.satin.still(s, a); STYLE.embers.still(s, a); }
+  };
+  STYLE.energywire = {
+    // G2 "Energy wire": Live wire with sound-wave energy around it. Three phase-shifted wave strands travel along the
+    // spectrum's shape; a sheer plasma band swells between them where the bands are busy or rising; bright pulses run
+    // along the wire; at a jump the wire crackles and arcs branch off. Steady music: a smooth wire with a slow, low
+    // ripple. (The multi-strand idea echoes Carbon's I8 braid; arcs only on jumps follow its I5 advice.)
+    att: 0.04, rel: 0.28,
+    init: function (s) { STYLE.livewire.init(s); s.rng = 4545; },
+    step: function (s, t, dt) { STYLE.livewire.step(s, t, dt); },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var xs = xsFor(w, s), K = 3 * (N - 1) + 1, X = s.EX || (s.EX = new Float32Array(K)), Y = s.EY || (s.EY = new Float32Array(K)), E = s.EE || (s.EE = new Float32Array(K)), hs = h / 200, j, k;
+      for (j = 0; j < K; j++) {                                // a dense line along the spectrum, with its local energy
+        var b = j / 3, i0 = Math.floor(b), fr = b - i0, i1 = Math.min(N - 1, i0 + 1), v = s.v[i0] * (1 - fr) + s.v[i1] * fr, ht = s.heat[i0] * (1 - fr) + s.heat[i1] * fr;
+        X[j] = xs[i0] * (1 - fr) + xs[i1] * fr; Y[j] = yOf(v, h); E[j] = Math.min(1, Math.max(0, (v - 0.4) / 0.5) * 0.45 + ht * 1.1);
+      }
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      // the plasma band: a sheer field between the outer strands, only where there is energy
+      var fieldA = s.fa || (s.fa = new Float32Array(N));
+      for (j = 0; j < N; j++) fieldA[j] = E[j * 3] * 0.13;
+      ctx.beginPath();
+      for (j = 0; j < K; j++) { var A0 = (2 + 10 * E[j]) * hs; if (j) ctx.lineTo(X[j], Y[j] - A0); else ctx.moveTo(X[j], Y[j] - A0); }
+      for (j = K - 1; j >= 0; j--) ctx.lineTo(X[j], Y[j] + (2 + 10 * E[j]) * hs);
+      ctx.closePath(); ctx.fillStyle = alphaGrad(ctx, w, xs, '56,189,248', fieldA); ctx.fill();
+      // three wave strands, a third of a cycle apart, travelling along the spectrum; they swell with the energy
+      var cols = ['56,189,248', '122,176,224', '159,208,255'], al = [0.55, 0.42, 0.32];
+      for (k = 0; k < 3; k++) {
+        ctx.beginPath();
+        for (j = 0; j < K; j++) {
+          var A = (1.5 + 10 * E[j]) * hs, yy = Y[j] + A * Math.sin(X[j] * 2 * Math.PI / (70 * Math.max(0.8, hs)) - t * (2.2 + 1.5 * E[j]) + k * 2.094);
+          if (j) ctx.lineTo(X[j], yy); else ctx.moveTo(X[j], yy);
+        }
+        ctx.strokeStyle = 'rgba(' + cols[k] + ',' + al[k] + ')'; ctx.lineWidth = 1; ctx.stroke();
+      }
+      // the wire itself and its sparks: exactly Live wire (bloom, neon, white-hot core; crackle only where a band jumps)
+      STYLE.livewire.draw(ctx, w, h, s);
+      // pulses running along the wire, brighter where the music is fuller
+      var glow = sprite('200,235,255', dpr, 0.14);
+      ctx.globalCompositeOperation = 'lighter';
+      for (k = 0; k < 5; k++) {
+        var u = ((t * 0.16 + k / 5) % 1 + 1) % 1, jj = Math.min(K - 1, Math.floor(u * (K - 1))), lv = Math.max(0.15, Math.min(1, (s.v[Math.floor(jj / 3)] - 0.3) / 0.6)), z = (10 + 8 * lv) * Math.max(0.7, hs);
+        ctx.globalAlpha = 0.35 + 0.6 * lv; ctx.drawImage(glow, X[jj] - z / 2, Y[jj] - z / 2, z, z);
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) { STYLE.livewire.still(s, a); }
+  };
+
+  STYLE.nova2 = {
+    // H2 "Nova, reworked": the intro's burst read as a clear spectrum. A fan of 31 rays from a white-hot point:
+    // low notes on the left in warm gold-white, mids white at the top, high notes on the right in ice blue, with quiet
+    // ticks. Each ray's length is its band, half its level and half how it moves against its own recent average, so
+    // the bass and the treble are as lively as the middle. A dot marks each ray's tip; a ray that rises throws
+    // particles from its tip; the point breathes with the whole music, not only the bass.
+    att: 0.04, rel: 0.30,
+    init: function (s) {
+      STYLE.nova.init(s); s.ref = new Float32Array(N); s.rng = 6262; s.all = 0; s.refInit = false;
+    },
+    step: function (s, t, dt) {
+      if (!s.refInit) { s.ref.set(s.tgt); s.refInit = true; }
+      follow(s.ref, s.tgt, dt, 3, 3);
+      rises(s, dt, 0.08);
+      var i, p, e = 0;
+      for (i = 0; i < N; i++) e += s.v[i] / N;
+      s.all += (e - s.all) * (1 - Math.exp(-dt / (e > s.all ? 0.05 : 0.4)));
+      for (i = 0; i < N; i++) {
+        s.acc[i] += dt * (7 * Math.pow(s.heat[i], 1.4) + 0.3 * Math.pow(s.v[i], 3));
+        while (s.acc[i] >= 1) {
+          s.acc[i] -= 1; p = s.next; s.next = (s.next + 1) % s.M;
+          s.pa[p] = Math.PI * (0.935 - 0.87 * (i + 0.5 + (rnd(s) - 0.5) * 0.6) / N); s.pr[p] = STYLE.nova2.len(s, i);
+          s.pv[p] = 0.25 + 0.3 * s.heat[i] + rnd(s) * 0.1; s.age[p] = 0; s.life[p] = 0.6 + rnd(s) * 0.7; s.kind[p] = i;
+        }
+      }
+      for (p = 0; p < s.M; p++) { if (s.life[p] <= 0) continue; s.age[p] += dt; if (s.age[p] >= s.life[p]) { s.life[p] = 0; continue; } s.pr[p] += s.pv[p] * dt; }
+    },
+    len: function (s, i) {                                     // half the level, half the movement against its own average
+      var rel = Math.max(0, Math.min(1, 0.5 + (s.v[i] - s.ref[i]) * 3));
+      return 0.16 + 0.84 * (0.5 * Math.max(0, Math.min(1, (s.v[i] - 0.2) / 0.75)) + 0.5 * rel);
+    },
+    col: function (i) {                                        // gold-white (low) -> white (mid) -> ice blue (high)
+      var u = i / (N - 1), a = [236, 196, 128], b = [244, 246, 252], c = [120, 190, 240], q = u < 0.5 ? u * 2 : (u - 0.5) * 2, f = u < 0.5 ? a : b, g = u < 0.5 ? b : c;
+      return Math.round(f[0] + (g[0] - f[0]) * q) + ',' + Math.round(f[1] + (g[1] - f[1]) * q) + ',' + Math.round(f[2] + (g[2] - f[2]) * q);
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var cx = w / 2, cy = h - 4, Ry = h - TOP - 10, Rx = Math.min(w / 2 - 12, Ry * 1.9), i, p, st = STYLE.nova2;
+      var sky = s.cache.nsky;
+      if (!sky) {                                              // the star field and the quiet ticks, drawn once per size
+        sky = s.cache.nsky = document.createElement('canvas'); sky.width = Math.max(1, Math.round(w * dpr)); sky.height = Math.max(1, Math.round(h * dpr));
+        var kx = sky.getContext('2d', { willReadFrequently: !!s.cpu }); kx.drawImage(starfield(s, w, h, dpr, Math.round(w * h / 2600), false), 0, 0);
+        kx.setTransform(dpr, 0, 0, dpr, 0, 0); kx.fillStyle = 'rgba(136,136,160,0.75)'; kx.font = '10px Inter, system-ui, sans-serif'; kx.textAlign = 'center';
+        if (h >= 80 && w >= 240) [[0, 'low'], [7, '100'], [17, '1k'], [27, '10k'], [30, 'high']].forEach(function (q) {
+          var a = Math.PI * (0.935 - 0.87 * (q[0] + 0.5) / N), x = cx + Math.cos(a) * (Rx + 2), y = cy - Math.sin(a) * (Ry + 2);
+          kx.fillRect(x - 0.5, y - 0.5, 1.2, 1.2);
+          kx.fillText(q[1], cx + Math.cos(a) * Math.min(Rx + 2, w / 2 - 14), Math.min(h - 2, cy - Math.sin(a) * (Ry + 2) - 4));
+        });
+      }
+      ctx.drawImage(sky, 0, 0, w, h);
+      var cols = s.cache.ncol || (s.cache.ncol = (function () { var c = []; for (var k = 0; k < N; k++) c.push(st.col(k)); return c; })());
+      ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round';
+      for (i = 0; i < N; i++) {                                // the rays: one per band, its colour = where it sits low -> high
+        var a2 = Math.PI * (0.935 - 0.87 * (i + 0.5) / N), L = st.len(s, i), x0 = cx + Math.cos(a2) * Rx * 0.06, y0 = cy - Math.sin(a2) * Ry * 0.06, x1 = cx + Math.cos(a2) * Rx * L, y1 = cy - Math.sin(a2) * Ry * L;
+        var g = ctx.createLinearGradient(x0, y0, x1, y1);
+        g.addColorStop(0, 'rgba(255,255,255,0.7)'); g.addColorStop(0.25, 'rgba(' + cols[i] + ',0.55)'); g.addColorStop(1, 'rgba(' + cols[i] + ',' + (0.25 + 0.5 * s.heat[i]).toFixed(3) + ')');
+        ctx.strokeStyle = g; ctx.lineWidth = 1.4 + 1.2 * s.heat[i]; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+        ctx.fillStyle = 'rgba(' + cols[i] + ',' + (0.55 + 0.45 * s.heat[i]).toFixed(3) + ')'; ctx.fillRect(x1 - 1.3, y1 - 1.3, 2.6, 2.6);   // the tip
+      }
+      var cr = 12 + 26 * Math.min(1, s.all * 1.3), cg = ctx.createRadialGradient(cx, cy, 0, cx, cy, cr);   // the point: the whole music
+      cg.addColorStop(0, 'rgba(255,255,255,0.9)'); cg.addColorStop(0.3, 'rgba(224,242,254,0.35)'); cg.addColorStop(1, 'rgba(56,189,248,0)');
+      ctx.fillStyle = cg; ctx.fillRect(cx - cr, cy - cr, cr * 2, cr);
+      var spr = sprite('255,255,255', dpr, 0.2);
+      for (p = 0; p < s.M; p++) {                              // particles thrown from the tip of a ray that rose
+        if (s.life[p] <= 0) continue;
+        var f = 1 - s.age[p] / s.life[p], z = 4 + 4 * f, px = cx + Math.cos(s.pa[p]) * Rx * s.pr[p], py = cy - Math.sin(s.pa[p]) * Ry * s.pr[p];
+        ctx.globalAlpha = f * f; ctx.drawImage(spr, px - z / 2, py - z / 2, z, z);
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) { STYLE.nova.still(s, a); s.ref.set(a); s.refInit = true; var e = 0; for (var i = 0; i < N; i++) e += a[i] / N; s.all = e; }
+  };
+
+  // ---- D2 "Star constellation" and N2 "Nebula" (owner follow-ups 2026-12-05). They only call shared helpers;
+  //      the chosen styles' own drawing (embers, charged, satin) is not touched. ----
+  STYLE.stars = {
+    // Constellation as a real night sky: three fixed stars per band at scattered heights, varied in size and brightness,
+    // twinkling softly over a faint deep star field. The music lights each band's stars up to its level; the highest lit
+    // star of each band (its lead star) joins its neighbours' with thin constellation lines that fade as the music falls.
+    // Charged embers' electricity at a jump: arcs crackle along the lines there and sparks leave the lead star.
+    att: 0.04, rel: 0.32,
+    init: function (s) {
+      var q = { rng: 4242 }, i, k;
+      s.prev = new Float32Array(N); s.heat = new Float32Array(N); s.rng = 8080; s.seed = 1; s.jt = 0; s.sp = [];
+      s.SX = new Float32Array(N * 3); s.SH = new Float32Array(N * 3); s.SM = new Float32Array(N * 3); s.SP = new Float32Array(N * 3);
+      for (i = 0; i < N; i++) for (k = 0; k < 3; k++) { var j = i * 3 + k; s.SX[j] = (rnd(q) - 0.5) * 0.8; s.SH[j] = 0.16 + 0.78 * (k + rnd(q)) / 3; s.SM[j] = 0.4 + rnd(q); s.SP[j] = rnd(q) * 6.283; }
+      s.lead = new Int8Array(N).fill(-1); s.lineA = new Float32Array(N);
+    },
+    bright: function (s, i) { return 0.62 + 0.12 * Math.sin(i * 1.7) * Math.sin(i * 0.53); },   // a slightly uneven bar, so figures break into groups
+    leads: function (s) {
+      for (var i = 0; i < N; i++) { var best = -1; for (var k = 0; k < 3; k++) { var hgt = s.SH[i * 3 + k]; if (hgt <= s.v[i] + 0.02 && (best < 0 || hgt > s.SH[i * 3 + best])) best = k; } s.lead[i] = best; }
+    },
+    step: function (s, t, dt) {
+      rises(s, dt, 0.08); STYLE.stars.leads(s);
+      var i;
+      for (i = 0; i < N - 1; i++) {
+        var on = s.lead[i] >= 0 && s.lead[i + 1] >= 0 && Math.min(s.v[i], s.v[i + 1]) > STYLE.stars.bright(s, i) ? Math.min(s.v[i], s.v[i + 1]) : 0;   // only bright pairs: a figure, not a line chart
+        s.lineA[i] += (on - s.lineA[i]) * (1 - Math.exp(-dt / (on > s.lineA[i] ? 0.12 : 0.6)));
+      }
+      for (i = 0; i < N; i++) if (s.heat[i] > 0.5 && s.lead[i] >= 0 && s.sp.length < 30 && rnd(s) < dt * 7 * s.heat[i])
+        s.sp.push({ x: s.SX[i * 3 + s.lead[i]], i: i, y: s.SH[i * 3 + s.lead[i]], vy: 0.9 + 0.8 * s.heat[i], vx: (rnd(s) - 0.5) * 0.05, age: 0, life: 0.5 + rnd(s) * 0.4, sd: Math.floor(rnd(s) * 4e9), y0: s.SH[i * 3 + s.lead[i]] });
+      var kd = Math.exp(-dt / 0.12);
+      for (var p = s.sp.length - 1; p >= 0; p--) { var S = s.sp[p]; S.age += dt; if (S.age > S.life) { s.sp.splice(p, 1); continue; } S.vy = Math.max(0.1, S.vy * kd); S.y += S.vy * dt; S.x += S.vx * dt * N; }
+      s.jt += dt; if (s.jt >= 0.05) { s.jt = 0; s.seed = Math.floor(rnd(s) * 4e9); }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var xs = xsFor(w, s), slot = w / N, hh = h - TOP - 6, i, k, j;
+      function px(i, k) { return xs[i] + s.SX[i * 3 + k] * slot; }
+      function py(hgt) { return h - 4 - hgt * hh; }
+      ctx.drawImage(starfield(s, w, h, dpr, Math.round(w * h / 1300), false), 0, 0, w, h);    // depth: a faint far field
+      ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      for (i = 0; i < N - 1; i++) {                                                         // the constellation figures
+        var a = s.lineA[i]; if (a < 0.02 || s.lead[i] < 0 || s.lead[i + 1] < 0) continue;
+        var x0 = px(i, s.lead[i]), y0 = py(s.SH[i * 3 + s.lead[i]]), x1 = px(i + 1, s.lead[i + 1]), y1 = py(s.SH[(i + 1) * 3 + s.lead[i + 1]]), hot = Math.max(s.heat[i], s.heat[i + 1]);
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.strokeStyle = 'rgba(159,208,255,' + (0.06 + 0.4 * a).toFixed(3) + ')'; ctx.lineWidth = 0.8; ctx.stroke();
+        if (hot > 0.5) {                                                                     // crackle along the line on a jump
+          var bp = new Path2D(); bolt(bp, x0, y0, x1, y1, 6 * hot, s.seed + i * 13);
+          ctx.strokeStyle = 'rgba(56,189,248,0.14)'; ctx.lineWidth = 4; ctx.stroke(bp);
+          ctx.strokeStyle = 'rgba(186,230,253,0.85)'; ctx.lineWidth = 1; ctx.stroke(bp);
+          if (hot > 0.85) { ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 0.7; ctx.stroke(bp); }
+        }
+      }
+      var white = sprite('235,242,255', dpr, 0.09), warm = sprite('246,222,176', dpr, 0.09);
+      ctx.globalCompositeOperation = 'lighter';
+      for (i = 0; i < N; i++) for (k = 0; k < 3; k++) {                                     // the stars: size, brightness, twinkle
+        j = i * 3 + k;
+        var lit = Math.max(0.07, Math.min(1, (s.v[i] - s.SH[j]) * 5 + 0.15)), lead = k === s.lead[i], tw = 0.85 + 0.15 * Math.sin(t * (1.1 + 1.7 * (s.SP[j] % 1)) + s.SP[j]);
+        var z = (4 + 5.5 * s.SM[j]) * (lead ? 1.5 : 1) * (0.7 + 0.3 * lit) * Math.min(1, h / 140), x = px(i, k), y = py(s.SH[j]);
+        ctx.globalAlpha = Math.min(1, (0.18 + 0.95 * lit) * tw * (lead ? 1.1 : 0.7)); ctx.drawImage(i < 9 ? warm : white, x - z / 2, y - z / 2, z, z);
+        if (lead && lit > 0.6 && h >= 80) { ctx.globalAlpha = 0.3 * lit * tw; ctx.fillStyle = '#dbeafe'; ctx.fillRect(x - z * 0.9, y - 0.4, z * 1.8, 0.8); ctx.fillRect(x - 0.4, y - z * 0.9, 0.8, z * 1.8); }   // diffraction spikes
+      }
+      var crisp = sprite('225,240,255', dpr, 0.1);
+      for (var p = 0; p < s.sp.length; p++) {                                               // sparks leaving the lead stars
+        var S = s.sp[p], f = 1 - S.age / S.life, sxp = xs[S.i] + S.x * slot, syp = py(S.y);
+        if (S.age < 0.09) { var ap = new Path2D(); bolt(ap, xs[S.i] + S.x * slot, py(S.y0), sxp, syp, 6, S.sd); ctx.globalAlpha = 0.8; ctx.strokeStyle = 'rgba(186,230,253,0.85)'; ctx.lineWidth = 1; ctx.stroke(ap); }
+        ctx.globalAlpha = f; ctx.drawImage(crisp, sxp - 3.5, syp - 3.5, 7, 7);
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) {
+      s.v.set(a); s.heat.fill(0); s.sp = []; STYLE.stars.leads(s);
+      for (var i = 0; i < N - 1; i++) s.lineA[i] = s.lead[i] >= 0 && s.lead[i + 1] >= 0 && Math.min(a[i], a[i + 1]) > STYLE.stars.bright(s, i) ? Math.min(a[i], a[i + 1]) : 0;
+    }
+  };
+  function nebulaTex(w, h, dpr, warm, cpu) {     // a tileable cloud texture drawn once: many soft blobs, at the canvas's own resolution
+    var TW = Math.max(8, Math.round(w * 1.5 * dpr)), TH = Math.max(8, Math.round(h * dpr)), c = document.createElement('canvas'), x, q = { rng: warm ? 1717 : 2929 }, i, k;
+    c.width = TW; c.height = TH; x = c.getContext('2d', { willReadFrequently: !!cpu });
+    var cols = warm ? ['232,170,96', '139,92,246', '214,120,140'] : ['56,189,248', '45,212,191', '70,110,225'];
+    for (i = 0; i < 170; i++) {
+      var bx = rnd(q) * TW, by = TH * (0.15 + 0.8 * Math.pow(rnd(q), 0.8)), r = 6 + Math.pow(rnd(q), 2) * TH * 0.55, col = cols[Math.floor(rnd(q) * 3)], al = 0.03 + rnd(q) * 0.07;
+      for (k = -1; k <= 1; k++) {                // wrap so the layer tiles as it drifts
+        var g = x.createRadialGradient(bx + k * TW, by, 0, bx + k * TW, by, r);
+        g.addColorStop(0, 'rgba(' + col + ',' + al.toFixed(3) + ')'); g.addColorStop(0.5, 'rgba(' + col + ',' + (al * 0.4).toFixed(3) + ')'); g.addColorStop(1, 'rgba(' + col + ',0)');
+        x.fillStyle = g; x.fillRect(bx + k * TW - r, by - r, r * 2, r * 2);
+      }
+    }
+    return c;
+  }
+  var BLOB = {};
+  function blob(rgb) {                           // a soft glow with no hard core
+    if (BLOB[rgb]) return BLOB[rgb];
+    var c = document.createElement('canvas'); c.width = c.height = 64; var x = c.getContext('2d', { willReadFrequently: true }), g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+    g.addColorStop(0, 'rgba(' + rgb + ',0.9)'); g.addColorStop(0.4, 'rgba(' + rgb + ',0.35)'); g.addColorStop(1, 'rgba(' + rgb + ',0)'); x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+    return (BLOB[rgb] = c);
+  }
+  STYLE.nebula = {
+    maxDpr: 1,                                   // a hint for the page: soft gas looks the same at 1x and costs about half
+    // The Nebula braid as a real nebula: two layers of soft gas drift slowly at different speeds (depth), the warm layer
+    // brightening with the lows and the cool layer with the highs; the music lights its bands from within as soft glows
+    // along the spectrum (warm low -> cool high); the braid's strands are faint filaments inside the gas; faint stars.
+    att: 0.042, rel: 0.24,
+    init: function (s) { STYLE.braid.init(s); s.lowE = 0; s.highE = 0; },
+    step: function (s, t, dt) {
+      STYLE.braid.step(s, t, dt);
+      var lo = 0, hi = 0, i, kk = 1 - Math.exp(-dt / 0.5);
+      for (i = 0; i < 10; i++) lo += s.v[i] / 10; for (i = 21; i < N; i++) hi += s.v[i] / 10;
+      s.lowE += (lo - s.lowE) * kk; s.highE += (hi - s.highE) * kk;
+    },
+    draw: function (ctx, w, h, s, t, dpr, pal, dt) {
+      var xs = xsFor(w, s), sc = h - TOP - 2, hs = h / 200, i, W2 = Math.max(1, Math.round(w * dpr)), H2 = Math.max(1, Math.round(h * dpr));
+      var tw = s.cache.nw || (s.cache.nw = nebulaTex(w, h, dpr, true, s.cpu)), tc = s.cache.nc || (s.cache.nc = nebulaTex(w, h, dpr, false, s.cpu)), TWd = tw.width;
+      function mk() { var c = document.createElement('canvas'); c.width = W2; c.height = H2; return c; }
+      var gas = s.cache.gas || (s.cache.gas = mk()), glow = s.cache.glow || (s.cache.glow = mk());
+      // The gas drifts a few pixels a second, so it is redrawn 15 times a second; the glows follow the music, 30 times a
+      // second (2026-12-05: by the clock, not by frame count, so a 120-frame screen and a 60-frame one move alike). Every
+      // frame just copies those layers (plain copies) and draws the strands.
+      // Inside the layer everything is laid with normal blending: on this near-black ground it looks like adding light,
+      // and in software drawing it costs about a quarter (measured 0.19 vs 0.85 ms for a full-slot copy at 2880 x 450).
+      var gasDue = !s.cache.gasOk || !(t - s.gasAt < 1 / 15) || t < s.gasAt;
+      if (gasDue) {
+        s.gasAt = t;
+        var g = gas.getContext('2d', { willReadFrequently: !!s.cpu }); g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1; g.clearRect(0, 0, W2, H2);
+        g.drawImage(starfield(s, w, h, dpr, Math.round(w * h / 2200), true), 0, 0);
+        [[tc, 6, Math.min(0.9, 0.25 + 0.75 * Math.max(0, s.highE - 0.2)), 2 * Math.sin(t * 0.07)], [tw, 3.5, Math.min(0.9, 0.25 + 0.75 * Math.max(0, s.lowE - 0.3)), -2 * Math.sin(t * 0.05 + 1)]].forEach(function (L) {
+          var off = Math.round((((t * L[1] * dpr) % TWd) + TWd) % TWd), dy = Math.round(L[3] * dpr);    // whole pixels: an unscaled copy
+          g.globalAlpha = Math.min(1, L[2] * 1.3); g.drawImage(L[0], -off, dy); g.drawImage(L[0], TWd - off, dy);   // x1.3: normal blending adds a little less light than 'lighter' did
+        });
+        s.cache.gasOk = true;
+      }
+      // the braid's strands, softened into filaments inside the gas
+      var Y = s.Y || (s.Y = new Float32Array(N)), y2 = s.y2 || (s.y2 = new Float32Array(N)), y3 = s.y3 || (s.y3 = new Float32Array(N)), a1 = s.a1 || (s.a1 = new Float32Array(N)), a2 = s.a2 || (s.a2 = new Float32Array(N));
+      for (i = 0; i < N; i++) {
+        var p = Math.cos(Math.PI * i / 4.5), p3 = -Math.cos(Math.PI * i / 4.5 + 0.9), live = s.v[i];
+        Y[i] = h - 4 - ceil76(live) * sc; y2[i] = Y[i] + p * ((s.b2[i] - live) * sc * 1.2 + 10 * hs); y3[i] = Y[i] + p3 * ((s.b3[i] - live) * sc + 13 * hs);
+        a1[i] = Math.max(0, Math.min(1, (live - 0.28) / 0.3));
+      }
+      // The glows, the slow violet tail and the soft bloom of the live strand go into their own layer, 30 times a second,
+      // preferably on frames the gas skips: soft light a frame late looks the same, and each wide stroke costs ~0.5 ms.
+      if (!s.cache.glowOk || ((!(t - s.glowAt < 1 / 30) || t < s.glowAt) && !gasDue)) {
+        s.glowAt = t;
+        g = glow.getContext('2d', { willReadFrequently: !!s.cpu }); g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.globalCompositeOperation = 'source-over'; g.clearRect(0, 0, W2, H2);
+        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        for (i = 0; i < N; i++) {                              // the music lights its bands from within
+          var v = s.v[i], u = i / (N - 1), e = Math.max(0, (v - 0.3) / 0.6), crest = Math.max(0, s.b4[i] - s.b2[i]), al = 0.05 + 0.2 * e + 0.25 * Math.min(1, crest * 8);
+          if (al < 0.07) continue;                             // too faint to see: skip it
+          var rgb = u < 0.5 ? Math.round(236 - 120 * u * 2) + ',' + Math.round(176 + 20 * u * 2) + ',' + Math.round(110 + 120 * u * 2) : Math.round(116 - 60 * (u - 0.5) * 2) + ',' + Math.round(196 - 6 * (u - 0.5) * 2) + ',' + Math.round(230 + 18 * (u - 0.5) * 2);
+          var r = Math.min(50, 16 + 40 * e * e) * Math.min(hs, 1.2), y = h - 4 - ceil76(v) * sc + 8 * hs;
+          g.globalAlpha = Math.min(1, al * 1.25); g.drawImage(blob(rgb), xs[i] - r, y - r, r * 2, r * 2);
+        }
+        g.globalAlpha = 1; g.lineJoin = 'round'; g.lineCap = 'round';
+        for (i = 0; i < N; i++) a2[i] = a1[i] * 0.10;
+        g.beginPath(); mono(g, xs, y3, true); g.strokeStyle = alphaGrad(g, w, xs, '139,92,246', a2); g.lineWidth = 5 * hs; g.stroke();
+        for (i = 0; i < N; i++) a2[i] = a1[i] * 0.07;
+        g.beginPath(); mono(g, xs, Y, true); g.strokeStyle = alphaGrad(g, w, xs, '56,189,248', a2); g.lineWidth = 7 * hs; g.stroke();
+        s.cache.glowOk = true;
+      }
+      ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(gas, 0, 0); ctx.drawImage(glow, 0, 0); ctx.restore();
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.globalCompositeOperation = 'lighter';
+      for (i = 0; i < N; i++) a2[i] = a1[i] * 0.28;
+      ctx.beginPath(); mono(ctx, xs, y2, true); ctx.strokeStyle = alphaGrad(ctx, w, xs, '45,212,191', a2); ctx.lineWidth = 1; ctx.stroke();
+      ctx.beginPath(); mono(ctx, xs, Y, true);
+      for (i = 0; i < N; i++) a2[i] = 0.06 + a1[i] * 0.5;
+      ctx.strokeStyle = alphaGrad(ctx, w, xs, '159,208,255', a2); ctx.lineWidth = 1.1; ctx.stroke();
+      ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) { STYLE.braid.still(s, a); var lo = 0, hi = 0; for (var i = 0; i < 10; i++) lo += a[i] / 10; for (i = 21; i < N; i++) hi += a[i] / 10; s.lowE = lo; s.highE = hi; }
+  };
+
+  // ==== Intro-themed styles (council 2, 2026-12-05: docs/council/2026-12-05-spectrum-intro-themes/verdict.md), ported
+  //      unchanged from the design file the owner chose from, docs/mocks/2026-12-05-spectrum-intro-themes/generator/
+  //      intro_styles.js: Charged embers + notes, Plasma stave, Arc filament, Note drift, and Satin embers, which now
+  //      carries Note drift's notes (owner: "change the existing satin embers to be satin embers with notes"). Eclipse
+  //      corona and the mock-only Satin-embers-with-notes twin stay in the design file. ====
+  function ixInit(s, seed) {
+    s.rng = seed; s.prev = new Float32Array(N); s.heat = new Float32Array(N); s.slow = new Float32Array(N);
+    s.lag = new Float32Array(N); s.ref = new Float32Array(N); s.dev = new Float32Array(N); s.score = new Float32Array(N);
+    s.bucket = 1.5; s.cand = []; s.fires = [];
+    return s;
+  }
+  // Where a band starts something: it jumps above where it was ~0.15 s ago AND above its own last second. Each jump is
+  // judged against that band's own usual jumps (the last ~2.5 s), so a voice or a piano entry counts as much as a kick
+  // or a hi-hat. Rate-limited overall (a leaky bucket) with a short rest per band, so dense music never floods the picture.
+  function ixOnsets(s, t, dt, rate, burst, refr, fire) {
+    var kc = 1 - Math.exp(-dt / 0.06), kl = 1 - Math.exp(-dt / 0.15), ks = 1 - Math.exp(-dt / 1.0), kd = 1 - Math.exp(-dt / 2.5), c = s.cand, i, k;
+    c.length = 0;
+    for (i = 0; i < N; i++) {
+      var v = s.v[i], r = Math.max(0, (v - s.prev[i]) / Math.max(dt, 1e-3));
+      s.heat[i] += (Math.min(1, r * 1.8) - s.heat[i]) * kc; s.prev[i] = v;
+      s.lag[i] += (v - s.lag[i]) * kl; s.slow[i] += (v - s.slow[i]) * ks; s.ref[i] -= dt;
+      var j = v - s.lag[i];
+      s.score[i] = j / (2.2 * s.dev[i] + 0.025);
+      s.dev[i] += (Math.max(0, j) - s.dev[i]) * kd;
+      if (i > 0 && i < N - 1 && j > 0.03 && s.score[i] > 1 && v - s.slow[i] > 0.02 && v > 0.08 && s.ref[i] <= 0) c.push(i);   // not the two edge bands: the slot fades out there
+    }
+    s.bucket = Math.min(burst, s.bucket + dt * rate);
+    c.sort(function (a, b) { return s.score[b] - s.score[a]; });
+    for (k = 0; k < c.length && s.bucket >= 1; k++) {
+      i = c[k];
+      if (s.ref[i] > 0) continue;
+      s.bucket -= 1; s.ref[i] = refr;
+      if (i > 0) s.ref[i - 1] = Math.max(s.ref[i - 1], refr * 0.6);
+      if (i < N - 1) s.ref[i + 1] = Math.max(s.ref[i + 1], refr * 0.6);
+      var str = Math.min(1, (s.v[i] - s.lag[i]) * 7 + 0.25 * s.v[i]);
+      s.fires.push({ i: i, t: t, str: str });
+      fire(i, str);
+    }
+    while (s.fires.length && t - s.fires[0].t > 0.25) s.fires.shift();
+  }
+  function ixStaveV(v) { return 0.07 + 0.58 * v; }       // the staff sits in the lower part, leaving air for the notes
+  function ixDriftV(v) { return 0.04 + 0.40 * v; }       // Note drift's faint outline, low in the slot
+  var IXN = {};
+  // A music note drawn once into a small picture from its own shapes (never a font: Windows and Apple fonts differ).
+  // kind 0 crotchet, 1 quaver, 2 beamed pair, 3 semiquaver. A soft halo (blue unless given) is baked in, so no shadow is
+  // drawn per frame.
+  function ixNote(kind, rgb, dpr, halo) {
+    halo = halo || '56,189,248';
+    var key = kind + '|' + rgb + '|' + dpr + '|' + halo;
+    if (IXN[key]) return IXN[key];
+    var S = Math.round(40 * Math.max(1, dpr)), c = document.createElement('canvas'), x;
+    c.width = c.height = S; x = c.getContext('2d', { willReadFrequently: true });
+    x.scale(S / 40, S / 40);
+    function head(hx, hy) { x.beginPath(); x.ellipse(hx, hy, 5.2, 3.6, -0.42, 0, Math.PI * 2); x.fill(); }
+    function stem(sx, y0, y1) { x.fillRect(sx - 0.8, y1, 1.6, y0 - y1); }
+    function flag(sx, fy) {
+      x.beginPath(); x.moveTo(sx, fy); x.bezierCurveTo(sx + 1.5, fy + 5, sx + 8.5, fy + 7, sx + 6.2, fy + 15);
+      x.bezierCurveTo(sx + 6.4, fy + 10, sx + 3, fy + 8.4, sx, fy + 6.4); x.closePath(); x.fill();
+    }
+    function glyph() {
+      if (kind === 2) {
+        head(12, 31); head(28, 28); stem(16.6, 30, 10.5); stem(32.6, 27, 7.5);
+        x.beginPath(); x.moveTo(15.8, 10.5); x.lineTo(33.4, 7.5); x.lineTo(33.4, 11.3); x.lineTo(15.8, 14.3); x.closePath(); x.fill();
+      } else {
+        head(16, 30); stem(20.6, 29, 7);
+        if (kind === 1 || kind === 3) flag(20.6, 7);
+        if (kind === 3) flag(20.6, 12.5);
+      }
+    }
+    x.fillStyle = 'rgba(' + halo + ',0.9)'; x.shadowColor = 'rgba(' + halo + ',0.85)'; x.shadowBlur = 5 * S / 40; glyph();
+    x.shadowBlur = 0; x.shadowColor = 'transparent'; x.fillStyle = 'rgb(' + rgb + ')'; glyph();
+    return (IXN[key] = c);
+  }
+  // One note: placed, turned, sized (z = its picture's box in px), cross-fading from white to blue as it ages (q 0..1).
+  // It changes the transform: the caller puts it back after its loop.
+  function ixDrawNote(ctx, dpr, kind, x, y, rot, z, a, q, rgbA, rgbB, halo) {
+    if (a <= 0.01) return;
+    var c = Math.cos(rot), sn = Math.sin(rot);
+    ctx.setTransform(dpr * c, dpr * sn, -dpr * sn, dpr * c, dpr * x, dpr * y);
+    if (q < 0.98) { ctx.globalAlpha = a * (1 - q); ctx.drawImage(ixNote(kind, rgbA, dpr, halo), -z / 2, -z / 2, z, z); }
+    if (q > 0.02) { ctx.globalAlpha = a * q; ctx.drawImage(ixNote(kind, rgbB, dpr, halo), -z / 2, -z / 2, z, z); }
+  }
+  // A layer of notes that can sit on top of any style. It keeps its own state in its own object (o.v IS the style's
+  // levels, the same array), so it never touches the style's fields. Where a band starts something, a note snaps up off
+  // that band's top, then rises and recedes into the dark as in Note drift, cooling from white-hot to gold (embers) or,
+  // one in seven, to the app's blue. With arc set, a short forked arc joins each newborn note to the outline for an
+  // instant, as Charged embers' sparks are joined.
+  function ixNotesInit(s, seed) {
+    var o = ixInit({ v: s.v }, seed), M = 24;
+    o.M = M; o.next = 0; o.cap = 14;
+    o.nx = new Float32Array(M); o.ny = new Float32Array(M); o.nr = new Float32Array(M); o.nvr = new Float32Array(M); o.nage = new Float32Array(M);
+    o.nlife = new Float32Array(M); o.nz = new Float32Array(M); o.nk = new Uint8Array(M); o.nc = new Uint8Array(M); o.ndx = new Float32Array(M); o.sd = new Uint32Array(M);
+    return o;
+  }
+  function ixNotesStep(o, t, dt, rate) {
+    var p, live = 0;
+    for (p = 0; p < o.M; p++) if (o.nlife[p] > 0) live++;
+    ixOnsets(o, t, dt, rate, 2, 0.6, function (b, str) {
+      if (live >= o.cap) return;
+      var q = o.next; o.next = (o.next + 1) % o.M; live++;
+      o.nx[q] = (b + 0.5 + (rnd(o) - 0.5) * 0.5) / N; o.ny[q] = o.v[b];
+      o.nr[q] = (rnd(o) - 0.5) * 0.5; o.nvr[q] = (rnd(o) - 0.5) * 0.25; o.ndx[q] = (rnd(o) - 0.5) * 0.06;
+      o.nage[q] = 0; o.nlife[q] = 2.4 + rnd(o) * 1.1; o.nz[q] = (0.78 + 0.4 * Math.min(1, o.v[b] * 1.2)) * (0.85 + 0.3 * str);
+      o.nk[q] = b <= 10 ? 0 : (b <= 21 ? (rnd(o) < 0.7 ? 1 : 2) : (rnd(o) < 0.5 ? 3 : 1)); o.nc[q] = rnd(o) < 0.14 ? 1 : 0; o.sd[q] = Math.floor(rnd(o) * 4e9);
+    });
+    for (p = 0; p < o.M; p++) {
+      if (o.nlife[p] <= 0) continue;
+      o.nage[p] += dt; o.nr[p] += o.nvr[p] * dt;
+      if (o.nage[p] >= o.nlife[p]) o.nlife[p] = 0;
+    }
+  }
+  function ixNotesDraw(ctx, w, h, o, dpr, arc, lift) {
+    var hs = h < 80 ? Math.max(0.3, h / 300) : Math.max(0.55, Math.min(1.1, h / 300)), vx = w / 2, vy = TOP + 0.06 * h, dim = o.stillMode ? 0.5 : 1, p;
+    var X = o.X || (o.X = new Float32Array(o.M)), Y = o.Y || (o.Y = new Float32Array(o.M));
+    o.cap = Math.round(14 * Math.max(0.7, Math.min(1.4, w / 864)));
+    for (p = 0; p < o.M; p++) {
+      if (o.nlife[p] <= 0) continue;
+      var q = o.nage[p] / o.nlife[p], d = Math.pow(q, 1.25), bx = o.nx[p] * w, by = yOf(o.ny[p], h) - lift;
+      var snap = 16 * hs * (1 - Math.exp(-o.nage[p] / 0.05));               // it snaps up off the top first, then drifts
+      X[p] = bx + (vx - bx) * d * 0.38 + o.ndx[p] * w * d; Y[p] = by - snap + (vy - by + snap) * d;
+    }
+    if (arc && !o.stillMode) {
+      var any = false;
+      ctx.beginPath();
+      for (p = 0; p < o.M; p++) {
+        if (o.nlife[p] <= 0 || o.nage[p] > 0.11) continue;
+        var x0 = o.nx[p] * w, y0 = yOf(o.ny[p], h), L = Math.hypot(X[p] - x0, Y[p] - y0);
+        if (L > 4) { bolt(ctx, x0, y0, X[p], Y[p], Math.min(12, L * 0.5), o.sd[p]); any = true; }
+      }
+      if (any) {
+        ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+        ctx.strokeStyle = 'rgba(56,189,248,0.16)'; ctx.lineWidth = 4; ctx.stroke();
+        ctx.strokeStyle = 'rgba(186,230,253,0.9)'; ctx.lineWidth = 1; ctx.stroke();
+      }
+    }
+    ctx.globalCompositeOperation = 'lighter';
+    for (p = 0; p < o.M; p++) {
+      if (o.nlife[p] <= 0) continue;
+      var qq = o.nage[p] / o.nlife[p], sc = 1 - 0.7 * Math.pow(qq, 1.25), blue = o.nc[p] === 1;
+      var a = Math.min(1, o.nage[p] / 0.1) * (qq < 0.3 ? 1 : Math.pow(1 - (qq - 0.3) / 0.7, 1.1)) * 0.86 * dim;
+      ixDrawNote(ctx, dpr, o.nk[p], X[p], Y[p], o.nr[p], 32 * hs * o.nz[p] * sc, a, Math.max(0, Math.min(1, (qq - 0.12) / 0.6)),
+                 blue ? '236,246,255' : '255,247,232', blue ? '122,176,224' : '232,184,109', blue ? '56,189,248' : '214,150,70');
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  }
+  function ixNotesStill(o, a) {
+    o.nlife.fill(0); o.stillMode = true;
+    var at = [5, 10, 15, 20, 25], ages = [0.5, 0.2, 0.6, 0.35, 0.15];
+    for (var p = 0; p < at.length; p++) {
+      var b = at[p];
+      o.nx[p] = (b + 0.5) / N; o.ny[p] = a[b]; o.nr[p] = (p % 2 ? 0.18 : -0.12); o.ndx[p] = 0;
+      o.nk[p] = b <= 10 ? 0 : (b <= 21 ? 1 : 2); o.nz[p] = 1; o.nc[p] = p === 3 ? 1 : 0; o.nlife[p] = 3; o.nage[p] = ages[p] * 3;
+    }
+  }
+  function ixStars(s, w, h, dpr, n, amax, seed) {        // a still sprinkle of dim stars, drawn once per size
+    var L = s.cache.ixStars;
+    if (L) return L;
+    L = s.cache.ixStars = document.createElement('canvas'); L.width = Math.max(1, Math.round(w * dpr)); L.height = Math.max(1, Math.round(h * dpr));
+    var x = L.getContext('2d', { willReadFrequently: !!s.cpu }), q = { rng: seed || 99 }, i;
+    x.setTransform(dpr, 0, 0, dpr, 0, 0);
+    for (i = 0; i < n; i++) {
+      var a = 0.05 + rnd(q) * amax, z = rnd(q) < 0.1 ? 1.6 : 1.1;
+      x.fillStyle = 'rgba(190,220,255,' + a.toFixed(3) + ')'; x.fillRect(rnd(q) * w, rnd(q) * h, z, z);
+    }
+    return L;
+  }
+  function ixEdge(ctx, s, w, rgb, a) {                    // a stroke colour that fades out at the slot's two ends
+    var key = 'ixE' + rgb + a, G = s.cache[key];
+    if (G) return G;
+    G = ctx.createLinearGradient(0, 0, w, 0);
+    G.addColorStop(0, 'rgba(' + rgb + ',0)'); G.addColorStop(0.05, 'rgba(' + rgb + ',' + a + ')');
+    G.addColorStop(0.95, 'rgba(' + rgb + ',' + a + ')'); G.addColorStop(1, 'rgba(' + rgb + ',0)');
+    return (s.cache[key] = G);
+  }
+
+  STYLE.stave = {
+    // S1 · Plasma stave (Carbon I1 + Claude F1). The intro's curving five-line staff ribbon IS the spectrum (low left,
+    // high right) and twists slowly in depth. Where a band starts something, a note fades out of the lines there and
+    // drifts up and away: an event, never a pitch (no clef, and a note never sits on a line). A big hit in two
+    // registers at once throws one forked bolt between them, as the intro's bolts cross its staves.
+    att: 0.065, rel: 0.38,
+    init: function (s) {
+      ixInit(s, 515); var M = 30; s.M = M; s.next = 0; s.cap = 16;
+      s.nx = new Float32Array(M); s.ny = new Float32Array(M); s.nvx = new Float32Array(M); s.nvy = new Float32Array(M);
+      s.nr = new Float32Array(M); s.nvr = new Float32Array(M); s.nage = new Float32Array(M); s.nlife = new Float32Array(M);
+      s.nz = new Float32Array(M); s.nk = new Uint8Array(M); s.glow = new Float32Array(N); s.bolts = []; s.lastBolt = -9; s.lastHi = -9;
+    },
+    step: function (s, t, dt) {
+      var i, p, k, live = 0;
+      for (p = 0; p < s.M; p++) if (s.nlife[p] > 0) live++;
+      ixOnsets(s, t, dt, 5, 3, 0.45, function (b, str) {
+        s.glow[b] = Math.max(s.glow[b], 0.5 + 0.5 * str);
+        if (b > 0) s.glow[b - 1] = Math.max(s.glow[b - 1], 0.35 * str);
+        if (b < N - 1) s.glow[b + 1] = Math.max(s.glow[b + 1], 0.35 * str);
+        for (var f = 0; f < s.fires.length - 1; f++) {            // a bolt between two registers that start together
+          var o = s.fires[f];
+          if (Math.abs(o.i - b) >= 7 && t - o.t < 0.09 && str + o.str > 1.0 && t - s.lastBolt > 0.75 && s.bolts.length < 2) {
+            s.bolts.push({ a: Math.min(o.i, b), b: Math.max(o.i, b), age: 0, life: 0.2, seed: Math.floor(rnd(s) * 4e9) });
+            s.lastBolt = t; s.glow[o.i] = 1; s.glow[b] = 1; break;
+          }
+        }
+        if (live >= s.cap) return;
+        var q = s.next; s.next = (s.next + 1) % s.M; live++;
+        var kind = b <= 10 ? 0 : (b <= 21 ? 1 : (t - s.lastHi < 0.16 ? 2 : (rnd(s) < 0.5 ? 3 : 1)));
+        if (b > 21) s.lastHi = t;
+        s.nx[q] = (b + 0.5 + (rnd(s) - 0.5) * 0.6) / N; s.ny[q] = ixStaveV(s.v[b]) + 0.03;
+        s.nvy[q] = 0.12 + 0.1 * str + rnd(s) * 0.05; s.nvx[q] = (rnd(s) - 0.5) * 0.02;
+        s.nr[q] = (rnd(s) - 0.5) * 0.56; s.nvr[q] = (rnd(s) - 0.5) * 0.35;
+        s.nage[q] = 0; s.nlife[q] = (kind === 0 ? 2.1 : (kind === 2 ? 1.3 : 1.6)) + rnd(s) * 0.5;
+        s.nz[q] = (kind === 0 ? 1.08 : (kind === 2 ? 1.0 : 0.92)) * (0.82 + 0.36 * str); s.nk[q] = kind;
+      });
+      var kg = Math.exp(-dt / 0.22);
+      for (i = 0; i < N; i++) s.glow[i] *= kg;
+      for (p = 0; p < s.M; p++) {
+        if (s.nlife[p] <= 0) continue;
+        s.nage[p] += dt;
+        if (s.nage[p] >= s.nlife[p] || s.ny[p] > 1.04) { s.nlife[p] = 0; continue; }
+        s.nvy[p] *= Math.exp(-dt / 1.8);
+        s.ny[p] += s.nvy[p] * dt; s.nx[p] += (s.nvx[p] + 0.006 * Math.sin(s.nage[p] * 2.2 + p)) * dt; s.nr[p] += s.nvr[p] * dt;
+      }
+      for (k = s.bolts.length - 1; k >= 0; k--) { s.bolts[k].age += dt; if (s.bolts[k].age > s.bolts[k].life) s.bolts.splice(k, 1); }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var xs = xsFor(w, s), sm = h < 80, hs = sm ? Math.max(0.1, h / 300) : Math.max(0.4, Math.min(1.15, h / 300)), hz = sm ? Math.max(0.3, h / 300) : Math.max(0.55, Math.min(1.1, h / 300)), i, k, p;
+      s.cap = Math.round(16 * Math.max(0.7, Math.min(1.45, w / 864)));
+      ctx.drawImage(ixStars(s, w, h, dpr, Math.round(w * h / 5200), 0.16, 77), 0, 0, w, h);
+      var C = s.C || (s.C = new Float32Array(N)), SP = s.SP || (s.SP = new Float32Array(N)), Y = s.Y || (s.Y = new Float32Array(N)), e = 0, tw = 1 + w / 1500;
+      for (i = 0; i < N; i++) {
+        C[i] = yOf(ixStaveV(s.v[i]), h); e += s.v[i] / N;
+        var tws = 0.22 + 0.78 * Math.abs(Math.cos(Math.PI * ((i + 0.5) / N) * tw - t * Math.PI * 2 / 28));
+        SP[i] = hs * (2.4 + 5.2 * Math.min(1, Math.max(0, s.v[i] - s.slow[i]) * 5 + 0.45 * s.v[i])) * tws;
+      }
+      var la = (0.35 + 0.65 * Math.min(1, e * 2.2)) * (s.stillMode ? 0.7 : 1);
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.beginPath(); smooth(ctx, xs, C);                       // a faint glow under the ribbon
+      ctx.strokeStyle = ixEdge(ctx, s, w, '56,189,248', 0.075); ctx.lineWidth = 18 * hs; ctx.globalAlpha = la; ctx.stroke();
+      for (var grp = 0; grp < 2; grp++) {                        // the five lines: the outer pair a little teal, the inner three blue
+        ctx.beginPath();
+        for (k = -2; k <= 2; k++) {
+          if ((Math.abs(k) === 2) !== (grp === 0)) continue;
+          for (i = 0; i < N; i++) Y[i] = C[i] + k * SP[i];
+          smooth(ctx, xs, Y);
+        }
+        ctx.strokeStyle = grp === 0 ? ixEdge(ctx, s, w, '94,200,210', 0.34) : ixEdge(ctx, s, w, '140,190,235', 0.58);
+        ctx.lineWidth = grp === 0 ? 1 : 1.15; ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgb(232,244,255)'; ctx.lineWidth = 1.2;  // the staff lights up where a note leaves it
+      for (i = 1; i < N - 1; i++) {
+        var gl = s.glow[i];
+        if (gl < 0.05) continue;
+        ctx.globalAlpha = Math.min(1, gl) * 0.75 * la; ctx.beginPath();
+        for (k = -2; k <= 2; k++) {
+          ctx.moveTo((xs[i - 1] + xs[i]) / 2, (C[i - 1] + C[i]) / 2 + k * (SP[i - 1] + SP[i]) / 2);
+          ctx.quadraticCurveTo(xs[i], C[i] + k * SP[i], (xs[i] + xs[i + 1]) / 2, (C[i] + C[i + 1]) / 2 + k * (SP[i] + SP[i + 1]) / 2);
+        }
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      for (k = 0; k < s.bolts.length; k++) {                     // the bolt between two registers, drawn as the banner draws one
+        var bo = s.bolts[k], f = 1 - bo.age / bo.life, ax = xs[bo.a], ay = C[bo.a] - 2 * SP[bo.a], bx = xs[bo.b], by = C[bo.b] - 2 * SP[bo.b];
+        var mx = (ax + bx) / 2, my = Math.max(TOP + 4, Math.min(ay, by) - (0.16 * h + 0.05 * (bx - ax))), sd = bo.seed + Math.floor(bo.age * 30) * 7919;
+        ctx.beginPath(); bolt(ctx, ax, ay, mx, my, (bx - ax) * 0.22, sd); bolt(ctx, mx, my, bx, by, (bx - ax) * 0.22, sd + 1);
+        ctx.globalAlpha = f; ctx.strokeStyle = 'rgba(56,189,248,0.14)'; ctx.lineWidth = 7 * hs; ctx.stroke();
+        ctx.strokeStyle = 'rgba(86,180,212,0.85)'; ctx.lineWidth = 1.6; ctx.stroke();
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 0.8; ctx.stroke();
+      }
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'lighter';
+      var dim = s.stillMode ? 0.5 : 1;
+      for (p = 0; p < s.M; p++) {                                // the notes, rising away and cooling from white to blue
+        if (s.nlife[p] <= 0) continue;
+        var q = s.nage[p] / s.nlife[p], top = Math.max(0, Math.min(1, (1.0 - s.ny[p]) / 0.18));
+        var a = Math.min(1, s.nage[p] / 0.09) * (q < 0.35 ? 1 : Math.pow(1 - (q - 0.35) / 0.65, 1.2)) * 0.9 * top * dim;
+        ixDrawNote(ctx, dpr, s.nk[p], s.nx[p] * w, yOf(s.ny[p], h), s.nr[p], 34 * hz * s.nz[p], a, Math.max(0, Math.min(1, (q - 0.2) / 0.7)), '236,244,255', '122,176,224');
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) {
+      s.v.set(a); s.slow.set(a); s.glow.fill(0); s.bolts = []; s.nlife.fill(0); s.stillMode = true;
+      var at = [5, 11, 16, 21, 26];
+      for (var p = 0; p < at.length; p++) {
+        var b = at[p];
+        s.nx[p] = (b + 0.5) / N; s.ny[p] = ixStaveV(a[b]) + 0.12 + 0.07 * (p % 3); s.nr[p] = (p % 2 ? 0.2 : -0.15);
+        s.nk[p] = b <= 10 ? 0 : (b <= 21 ? 1 : 2); s.nz[p] = 0.95; s.nage[p] = 0.6; s.nlife[p] = 2.0;
+      }
+    }
+  };
+
+  // S2 · Arc filament: one run of crackling bands, drawn as the banner draws electricity (bloom, neon, white-hot core).
+  function ixArc(ctx, s, xs, Y, a, b, hs, w) {
+    var n = 0, P = s.P, cm = 0, k, j, x0 = a > 0 ? (xs[a - 1] + xs[a]) / 2 : 0, x1 = b < N - 1 ? (xs[b] + xs[b + 1]) / 2 : w, steps = (b - a + 1) * 6;
+    for (j = 0; j <= steps; j++) {
+      var x = x0 + (x1 - x0) * j / steps, fi = Math.max(0, Math.min(N - 1, x / w * N - 0.5)), i0 = Math.floor(fi), fr = fi - i0, i1 = Math.min(N - 1, i0 + 1);
+      var y = Y[i0] + (Y[i1] - Y[i0]) * fr, c = s.crk[i0] + (s.crk[i1] - s.crk[i0]) * fr, u = fi / (N - 1), end = (j === 0 || j === steps) ? 0 : 1;
+      cm = Math.max(cm, c);
+      P[n++] = x; P[n++] = y + end * s.jit[(i0 * 5 + j) % s.jit.length] * Math.sqrt(c) * (10 + 22 * (1 - 0.6 * u)) * hs;   // broad on the bass, fine on the treble
+    }
+    ctx.beginPath(); ctx.moveTo(P[0], P[1]);
+    for (k = 2; k < n; k += 2) ctx.lineTo(P[k], P[k + 1]);
+    ctx.strokeStyle = 'rgba(56,189,248,' + (0.18 * cm).toFixed(3) + ')'; ctx.lineWidth = (8 + 8 * cm) * hs; ctx.stroke();
+    ctx.strokeStyle = 'rgba(86,190,232,' + Math.min(1, 1.1 * cm).toFixed(3) + ')'; ctx.lineWidth = 1.8; ctx.stroke();
+    if (cm > 0.25) { ctx.strokeStyle = 'rgba(248,250,252,' + (0.9 * (cm - 0.25) / 0.75).toFixed(3) + ')'; ctx.lineWidth = 0.9; ctx.stroke(); }
+  }
+  STYLE.arcfil = {
+    // S2 · Arc filament (Carbon I2 + the product-UX seat's Live wire), spiced after the owner's note ("that line is a bit
+    // too simple, maybe sound waves / bursts"). The spectrum is a filament of two braided strands that ARE sound waves:
+    // long slow waves at the bass end, fine quick ripples at the treble end, swelling where the music is busy and lying
+    // almost still where it is steady; silent bands fade out. Where a band starts something: that stretch breaks into
+    // white-cored lightning with short twigs, sound-wave fronts ring out from the point, and a big hit throws a spark
+    // burst; a bridge arc vaults between two registers that start together.
+    att: 0.05, rel: 0.30,
+    init: function (s) {
+      ixInit(s, 919); s.crk = new Float32Array(N); s.act = new Float32Array(N); s.jit = new Float32Array(N * 5); s.jt = 1;
+      s.bridges = []; s.twigs = []; s.rings = []; s.lastBr = -9;
+    },
+    step: function (s, t, dt) {
+      var i, k;
+      ixOnsets(s, t, dt, 7, 4, 0.3, function (b, str) {
+        s.crk[b] = Math.max(s.crk[b], 0.45 + 0.55 * str);
+        if (b > 0) s.crk[b - 1] = Math.max(s.crk[b - 1], 0.5 * str);
+        if (b < N - 1) s.crk[b + 1] = Math.max(s.crk[b + 1], 0.5 * str);
+        if (str > 0.5 && s.twigs.length < 8) s.twigs.push({ i: b, age: 0, life: 0.1 + rnd(s) * 0.08, seed: Math.floor(rnd(s) * 4e9), len: 0.6 + rnd(s) * 0.6, ang: -Math.PI / 2 + (rnd(s) - 0.5) * 1.3 });
+        if (s.rings.length < 10) s.rings.push({ i: b, age: 0, life: 0.75 + 0.3 * str, str: str, burst: str > 0.55, seed: Math.floor(rnd(s) * 4e9) });
+        for (var f = 0; f < s.fires.length - 1; f++) {
+          var o = s.fires[f], d = Math.abs(o.i - b);
+          if (d >= 4 && d <= 15 && t - o.t < 0.09 && t - s.lastBr > 0.35 && s.bridges.length < 2) {
+            s.bridges.push({ a: Math.min(o.i, b), b: Math.max(o.i, b), age: 0, life: 0.14 + rnd(s) * 0.08, seed: Math.floor(rnd(s) * 4e9) });
+            s.lastBr = t; break;
+          }
+        }
+      });
+      var kc = Math.exp(-dt / 0.28), ka = 1 - Math.exp(-dt / 0.12);
+      for (i = 0; i < N; i++) {
+        s.crk[i] *= kc;
+        s.act[i] += (Math.min(1, Math.max(0, s.v[i] - s.slow[i]) * 5 + 0.7 * s.crk[i]) - s.act[i]) * ka;   // how busy each band is right now
+      }
+      for (k = s.rings.length - 1; k >= 0; k--) { s.rings[k].age += dt; if (s.rings[k].age > s.rings[k].life + 0.2) s.rings.splice(k, 1); }
+      s.jt += dt;
+      if (s.jt >= 1 / 30) { s.jt = 0; for (i = 0; i < s.jit.length; i++) s.jit[i] = rnd(s) - 0.5; }   // the crackle changes 30 times a second
+      for (k = s.bridges.length - 1; k >= 0; k--) { s.bridges[k].age += dt; if (s.bridges[k].age > s.bridges[k].life) s.bridges.splice(k, 1); }
+      for (k = s.twigs.length - 1; k >= 0; k--) { s.twigs[k].age += dt; if (s.twigs[k].age > s.twigs[k].life) s.twigs.splice(k, 1); }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var xs = xsFor(w, s), hs = h < 80 ? Math.max(0.1, h / 300) : Math.max(0.45, Math.min(1.15, h / 300)), i, k, j, i0 = -1;
+      var Y = s.Y || (s.Y = new Float32Array(N));
+      s.P = s.P || new Float32Array(N * 14 + 8);
+      for (i = 0; i < N; i++) Y[i] = yOf(0.05 + 0.74 * s.v[i], h);
+      // The filament is a plasma tube with body: it swells with each band's level and with how busy the band is, its edges
+      // breathe, and inside it two sound-wave strands sweep from edge to edge (wavelength ~76 px at the bass end down to
+      // ~12 px at the treble end, so the wiggle itself shows the frequency).
+      var stp = 3, n = Math.ceil(w / stp) + 1, WA = s.WA, WB = s.WB, RB = s.RB, RU = s.RU, RD = s.RD, ph = 0;
+      if (!WA || WA.length < n * 2) {
+        WA = s.WA = new Float32Array(n * 2 + 8); WB = s.WB = new Float32Array(n * 2 + 8);
+        RB = s.RB = new Float32Array(n + 4); RU = s.RU = new Float32Array(n + 4); RD = s.RD = new Float32Array(n + 4);
+      }
+      for (j = 0; j < n; j++) {
+        var x = Math.min(w, j * stp), fi = Math.max(0, Math.min(N - 1, x / w * N - 0.5)), a0 = Math.floor(fi), fr = fi - a0, a1 = Math.min(N - 1, a0 + 1), u = fi / (N - 1);
+        var yb = Y[a0] + (Y[a1] - Y[a0]) * fr, act = s.act[a0] + (s.act[a1] - s.act[a0]) * fr, lv = s.v[a0] + (s.v[a1] - s.v[a0]) * fr;
+        ph += 2 * Math.PI * stp / ((70 - 60 * u) * hs + 6);
+        var edge = Math.min(1, x / 40, (w - x) / 40), T = hs * (3 + 20 * Math.pow(lv, 1.5) + 14 * act) * edge;
+        var br = 1 + 0.22 * Math.sin(ph * 0.5 - t * 2.6);                 // the edges breathe
+        RB[j] = yb; RU[j] = T * br; RD[j] = 0.7 * T * (2 - br);
+        var amp = (0.75 * T * (0.35 + 0.65 * Math.min(1, act * 2)) + 1.1 * hs) * edge;
+        WA[j * 2] = x; WA[j * 2 + 1] = yb + amp * Math.sin(ph - t * 7);
+        WB[j * 2] = x; WB[j * 2 + 1] = yb + 0.8 * amp * Math.sin(ph - t * 7 + 2.2);
+      }
+      // the plasma's strength follows each band's level, so silent bands leave open space, never a straight line
+      // The body: a soft halo and a bright core, two fills (measured 2026-12-05: a third, wider layer cost ~0.5 ms a frame in
+      // software drawing for little; drawing the body at half the pixels saved nothing, the copy back costs as much).
+      var gO = ctx.createLinearGradient(0, 0, w, 0), gC = ctx.createLinearGradient(0, 0, w, 0);
+      var gA = ctx.createLinearGradient(0, 0, w, 0), gB = ctx.createLinearGradient(0, 0, w, 0);
+      for (i = 0; i < N; i++) {
+        var al = Math.max(0, Math.min(1, (s.v[i] - 0.08) * 3.2)) * (i === 0 || i === N - 1 ? 0.5 : 1), u = (i + 0.5) / N, ha = Math.min(1, al * (0.7 + 0.6 * s.act[i]));
+        gO.addColorStop(u, 'rgba(60,165,236,' + (0.22 * ha).toFixed(3) + ')'); gC.addColorStop(u, 'rgba(170,225,255,' + (0.42 * ha).toFixed(3) + ')');
+        gA.addColorStop(u, 'rgba(150,215,250,' + (0.8 * al).toFixed(3) + ')'); gB.addColorStop(u, 'rgba(160,165,255,' + (0.55 * al).toFixed(3) + ')');
+      }
+      function tube(k) {                                         // the tube's body at k of its full thickness, as one closed band
+        ctx.beginPath(); ctx.moveTo(0, RB[0] - k * RU[0]);
+        for (var q2 = 1; q2 < n; q2++) ctx.lineTo(Math.min(w, q2 * stp), RB[q2] - k * RU[q2]);
+        for (q2 = n - 1; q2 >= 0; q2--) ctx.lineTo(Math.min(w, q2 * stp), RB[q2] + k * RD[q2]);
+        ctx.closePath();
+      }
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.beginPath(); smooth(ctx, xs, Y); ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();   // a soft blue glow falls below it
+      clipBlit(ctx, gradLayer(s, 'arcL', w, h, dpr || 1, [[0, 'rgba(56,189,248,0.10)'], [0.6, 'rgba(56,189,248,0.025)'], [1, 'rgba(56,189,248,0)']]), w, h);
+      tube(0.85); ctx.fillStyle = gO; ctx.fill();
+      tube(0.22); ctx.fillStyle = gC; ctx.fill();
+      ctx.beginPath(); ctx.moveTo(WA[0], WA[1]); for (j = 1; j < n; j++) ctx.lineTo(WA[j * 2], WA[j * 2 + 1]);
+      ctx.strokeStyle = gA; ctx.lineWidth = 1.4; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(WB[0], WB[1]); for (j = 1; j < n; j++) ctx.lineTo(WB[j * 2], WB[j * 2 + 1]);
+      ctx.strokeStyle = gB; ctx.lineWidth = 1.1; ctx.stroke();
+      for (i = 0; i <= N; i++) {                                 // lightning only where a band just started something
+        var on = i < N && s.crk[i] > 0.06;
+        if (on && i0 < 0) i0 = i;
+        if (!on && i0 >= 0) { ixArc(ctx, s, xs, Y, i0, i - 1, hs, w); i0 = -1; }
+      }
+      for (k = 0; k < s.twigs.length; k++) {
+        var tg = s.twigs[k], f = 1 - tg.age / tg.life, tx = xs[tg.i], ty = Y[tg.i], L = tg.len * 26 * hs;
+        ctx.beginPath(); bolt(ctx, tx, ty, tx + Math.cos(tg.ang) * L, ty + Math.sin(tg.ang) * L, L * 0.5, tg.seed);
+        ctx.strokeStyle = 'rgba(56,189,248,' + (0.16 * f).toFixed(3) + ')'; ctx.lineWidth = 4 * hs; ctx.stroke();
+        ctx.strokeStyle = 'rgba(186,230,253,' + (0.85 * f).toFixed(3) + ')'; ctx.lineWidth = 0.9; ctx.stroke();
+      }
+      for (k = 0; k < s.bridges.length; k++) {
+        var br = s.bridges[k], g2 = 1 - br.age / br.life, ax = xs[br.a], ay = Y[br.a], bx = xs[br.b], by = Y[br.b];
+        var mx = (ax + bx) / 2, my = Math.max(TOP + 2, Math.min(ay, by) - (0.1 * h + 0.12 * (bx - ax))), sd = br.seed + Math.floor(br.age * 30) * 7919;
+        ctx.beginPath(); bolt(ctx, ax, ay, mx, my, (bx - ax) * 0.2, sd); bolt(ctx, mx, my, bx, by, (bx - ax) * 0.2, sd + 3);
+        ctx.strokeStyle = 'rgba(56,189,248,' + (0.12 * g2).toFixed(3) + ')'; ctx.lineWidth = 8 * hs; ctx.stroke();
+        ctx.strokeStyle = 'rgba(86,180,212,' + (0.8 * g2).toFixed(3) + ')'; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.strokeStyle = 'rgba(248,250,252,' + (0.8 * g2).toFixed(3) + ')'; ctx.lineWidth = 0.8; ctx.stroke();
+      }
+      // sound-wave fronts: three rings ring out over the struck point (upper half, the slot's open space), the first one
+      // white-hot; a big hit also throws a burst of needle sparks, as the intro's first spark does
+      var dim = s.stillMode ? 0.5 : 1;
+      for (k = 0; k < s.rings.length; k++) {
+        var rg = s.rings[k], rx = xs[rg.i], ry = Y[rg.i], m;
+        for (m = 0; m < 3; m++) {
+          var ag = rg.age - m * 0.09, q = ag / rg.life;
+          if (ag <= 0 || q >= 1) continue;
+          var r = (6 + 92 * (1 - (1 - q) * (1 - q))) * hs * (0.7 + 0.5 * rg.str), wob = 0.05 * (1 - q), al2 = dim * Math.pow(1 - q, 1.5) * (0.45 + 0.55 * rg.str), e2;
+          ctx.beginPath();
+          for (e2 = 0; e2 <= 28; e2++) {                         // a front that shimmers a little as it travels
+            var th = Math.PI * (1.06 + 0.88 * e2 / 28), rr2 = r * (1 + wob * Math.sin(th * 9 + rg.age * 26 + m * 2));
+            if (e2 === 0) ctx.moveTo(rx + Math.cos(th) * rr2, ry + Math.sin(th) * rr2 * 0.78); else ctx.lineTo(rx + Math.cos(th) * rr2, ry + Math.sin(th) * rr2 * 0.78);
+          }
+          ctx.strokeStyle = 'rgba(56,189,248,' + (0.22 * al2).toFixed(3) + ')'; ctx.lineWidth = 5 * hs; ctx.stroke();   // its glow
+          ctx.strokeStyle = (m === 0 ? 'rgba(200,236,255,' : 'rgba(120,205,250,') + ((m === 0 ? 0.8 : 0.5) * al2).toFixed(3) + ')';
+          ctx.lineWidth = m === 0 ? 1.4 : 1; ctx.stroke();
+        }
+        if (rg.burst && rg.age < 0.32 && !s.stillMode) {
+          var bq = rg.age / 0.32, len = 24 * hs * Math.min(1, rg.age / 0.07), st2 = { rng: rg.seed };
+          ctx.beginPath();
+          for (m = 0; m < 10; m++) {
+            var an = Math.PI * (1.02 + 0.96 * (m + rnd(st2) * 0.8) / 10), r0 = 3 + len * 0.35, r1 = 3 + len * (0.7 + 0.5 * rnd(st2));
+            ctx.moveTo(rx + Math.cos(an) * r0, ry + Math.sin(an) * r0); ctx.lineTo(rx + Math.cos(an) * r1, ry + Math.sin(an) * r1);
+          }
+          ctx.strokeStyle = 'rgba(236,248,255,' + (0.85 * (1 - bq)).toFixed(3) + ')'; ctx.lineWidth = 1; ctx.stroke();
+          if (rg.age < 0.14) {
+            var z = 14 * hs; ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = 1 - rg.age / 0.14;
+            ctx.drawImage(sprite('255,255,255', dpr, 0.2), rx - z / 2, ry - z / 2, z, z);
+            ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+          }
+        }
+      }
+      if (s.stillMode) {                                         // the still: one frozen, faint arc, no white core
+        var sa = xs[7], sy = Y[7], sb = xs[17], sby = Y[17], smx = (sa + sb) / 2, smy = Math.max(TOP + 2, Math.min(sy, sby) - 0.12 * h);
+        ctx.beginPath(); bolt(ctx, sa, sy, smx, smy, (sb - sa) * 0.18, 4242); bolt(ctx, smx, smy, sb, sby, (sb - sa) * 0.18, 4243);
+        ctx.strokeStyle = 'rgba(122,176,224,0.3)'; ctx.lineWidth = 1; ctx.stroke();
+      }
+    },
+    still: function (s, a) {
+      s.v.set(a); s.slow.set(a); s.crk.fill(0); s.act.fill(0.18); s.bridges = []; s.twigs = []; s.stillMode = true;
+      s.rings = [{ i: 12, age: 0.3, life: 1, str: 0.6, burst: false, seed: 1 }];   // one frozen set of wave fronts
+    }
+  };
+
+  STYLE.notedrift = {
+    // S3 · Note drift (the product-UX seat's I2; Carbon's I4 is a cousin). A faint outline low in the slot over a dim
+    // starfield. Each new sound releases a note at its place, which shrinks, rises and recedes into the dark: receding,
+    // never approaching (approaching motion pulls the eye from the cover). A note's height comes from its age, never
+    // from its band, and there is no staff, so nothing suggests a melody.
+    att: 0.06, rel: 0.4,
+    init: function (s) {
+      ixInit(s, 303); var M = 26; s.M = M; s.next = 0; s.cap = 18;
+      s.nx = new Float32Array(M); s.ny = new Float32Array(M); s.nr = new Float32Array(M); s.nvr = new Float32Array(M); s.nage = new Float32Array(M);
+      s.nlife = new Float32Array(M); s.nz = new Float32Array(M); s.nk = new Uint8Array(M); s.nc = new Uint8Array(M); s.ndx = new Float32Array(M);
+    },
+    step: function (s, t, dt) {
+      var p, live = 0;
+      for (p = 0; p < s.M; p++) if (s.nlife[p] > 0) live++;
+      ixOnsets(s, t, dt, 3, 2, 0.6, function (b, str) {
+        if (live >= s.cap) return;
+        var q = s.next; s.next = (s.next + 1) % s.M; live++;
+        s.nx[q] = (b + 0.5 + (rnd(s) - 0.5) * 0.5) / N; s.ny[q] = ixDriftV(s.v[b]);
+        s.nr[q] = (rnd(s) - 0.5) * 0.5; s.nvr[q] = (rnd(s) - 0.5) * 0.25; s.ndx[q] = (rnd(s) - 0.5) * 0.06;
+        s.nage[q] = 0; s.nlife[q] = 2.6 + rnd(s) * 1.2; s.nz[q] = (0.8 + 0.45 * Math.min(1, s.v[b] * 1.2)) * (0.85 + 0.3 * str);
+        s.nk[q] = b <= 10 ? 0 : (b <= 21 ? (rnd(s) < 0.7 ? 1 : 2) : (rnd(s) < 0.5 ? 3 : 1)); s.nc[q] = rnd(s) < 0.1 ? 1 : 0;
+      });
+      for (p = 0; p < s.M; p++) {
+        if (s.nlife[p] <= 0) continue;
+        s.nage[p] += dt; s.nr[p] += s.nvr[p] * dt;
+        if (s.nage[p] >= s.nlife[p]) s.nlife[p] = 0;
+      }
+    },
+    draw: function (ctx, w, h, s, t, dpr) {
+      var xs = xsFor(w, s), hs = h < 80 ? Math.max(0.3, h / 300) : Math.max(0.55, Math.min(1.1, h / 300)), Y = s.Y || (s.Y = new Float32Array(N)), i, p;
+      s.cap = Math.round(18 * Math.max(0.7, Math.min(1.4, w / 864)));
+      ctx.drawImage(ixStars(s, w, h, dpr, Math.round(w * h / 2600), 0.2, 31), 0, 0, w, h);
+      for (i = 0; i < N; i++) Y[i] = yOf(ixDriftV(s.v[i]), h);
+      ctx.lineJoin = 'round'; ctx.beginPath(); smooth(ctx, xs, Y);
+      ctx.strokeStyle = ixEdge(ctx, s, w, '122,176,224', 0.24); ctx.lineWidth = 1; ctx.stroke();
+      var vx = w / 2, vy = TOP + 0.06 * h, dim = s.stillMode ? 0.5 : 1;
+      ctx.globalCompositeOperation = 'lighter';
+      for (p = 0; p < s.M; p++) {
+        if (s.nlife[p] <= 0) continue;
+        var q = s.nage[p] / s.nlife[p], d = Math.pow(q, 1.25), bx = s.nx[p] * w, by = yOf(s.ny[p], h);
+        var x = bx + (vx - bx) * d * 0.38 + s.ndx[p] * w * d, y = by + (vy - by) * d, sc = 1 - 0.7 * d;
+        var a = Math.min(1, s.nage[p] / 0.15) * (q < 0.3 ? 1 : Math.pow(1 - (q - 0.3) / 0.7, 1.1)) * 0.82 * dim;
+        ixDrawNote(ctx, dpr, s.nk[p], x, y, s.nr[p], 34 * hs * s.nz[p] * sc, a, Math.max(0, Math.min(1, (q - 0.15) / 0.7)),
+                   s.nc[p] ? '196,181,253' : '236,244,255', s.nc[p] ? '139,124,246' : '122,176,224');
+        if (s.nage[p] < 0.16 && !s.stillMode) {                  // a white-hot spark where it was born
+          var z = 12 * hs;
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = (1 - s.nage[p] / 0.16) * 0.8;
+          ctx.drawImage(sprite('255,255,255', dpr, 0.2), bx - z / 2, by - z / 2, z, z);
+        }
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    },
+    still: function (s, a) {
+      s.v.set(a); s.nlife.fill(0); s.stillMode = true;
+      var at = [4, 9, 14, 18, 23, 27], ages = [0.15, 0.5, 0.3, 0.65, 0.2, 0.45];
+      for (var p = 0; p < at.length; p++) {
+        var b = at[p];
+        s.nx[p] = (b + 0.5) / N; s.ny[p] = ixDriftV(a[b]); s.nr[p] = (p % 2 ? 0.18 : -0.12); s.ndx[p] = 0;
+        s.nk[p] = b <= 10 ? 0 : (b <= 21 ? 1 : 2); s.nz[p] = 1; s.nc[p] = p === 3 ? 1 : 0; s.nlife[p] = 3; s.nage[p] = ages[p] * 3;
+      }
+    }
+  };
+
+  // ---- Owner 12-05 on the mockups: "Can we do a version of charged embers with note drift as well? same for satin embers".
+  //      Each keeps its style exactly as shipped and adds the notes layer above it. ----
+  STYLE.chargednotes = {
+    // F3 · Charged embers with notes: Charged embers, unchanged; where a band starts something, a note snaps up off the
+    // outline, joined to it by a short forked arc for an instant, then rises and recedes into the dark, cooling from
+    // white-hot to gold (one in seven to the app's blue).
+    att: STYLE.charged.att, rel: STYLE.charged.rel,
+    init: function (s) { STYLE.charged.init(s); s.nl = ixNotesInit(s, 6161); },
+    step: function (s, t, dt) { STYLE.charged.step(s, t, dt); ixNotesStep(s.nl, t, dt, 2.6); },
+    draw: function (ctx, w, h, s, t, dpr, pal, dt) { STYLE.charged.draw(ctx, w, h, s, t, dpr, pal, dt); ixNotesDraw(ctx, w, h, s.nl, dpr, true, 0); },
+    still: function (s, a) { STYLE.charged.still(s, a); ixNotesStill(s.nl, a); }
+  };
+
+  // Satin embers now carries Note drift's notes (owner 2026-12-05): its bars, gold caps and embers are unchanged; the
+  // notes layer sits on top with its own state, so the key a listener chose (satinembers) keeps working.
+  (function (b) {
+    var init = b.init, step = b.step, draw = b.draw, still = b.still;
+    b.init = function (s) { init(s); s.nl = ixNotesInit(s, 7171); };
+    b.step = function (s, t, dt) { step(s, t, dt); ixNotesStep(s.nl, t, dt, 2.6); };
+    b.draw = function (ctx, w, h, s, t, dpr, pal, dt) { draw(ctx, w, h, s, t, dpr, pal, dt); ixNotesDraw(ctx, w, h, s.nl, dpr, false, 6); };
+    b.still = function (s, a) { still(s, a); ixNotesStill(s.nl, a); };
+  })(STYLE.satinembers);
+
+  function rnd(s) { s.rng = (Math.imul(s.rng, 1664525) + 1013904223) >>> 0; return s.rng / 4294967296; }
+
+  function State(style) {
+    this.style = STYLE[style] ? style : 'satin'; this.k = -1; this.cache = {}; this.cacheKey = '';
+    this.tgt = new Float32Array(N); this.v = new Float32Array(N);
+    STYLE[this.style].init && STYLE[this.style].init(this);
+  }
+  function step(s, t, dt) {
+    var k = Math.floor(t / HOST_DT), st = STYLE[s.style];
+    if (k !== s.k) { s.k = k; hostFrame(k, s.tgt); }
+    follow(s.v, s.tgt, dt, st.att, st.rel);
+    st.step && st.step(s, t, dt);
+  }
+  function render(ctx, w, h, dpr, s, t, pal, dt) {
+    var key = w + 'x' + h + '@' + dpr;
+    if (s.cacheKey !== key) { s.cacheKey = key; s.cache = {}; }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+    STYLE[s.style].draw(ctx, w, h, s, t, dpr, pal, dt);
+  }
+  // Run the music up to t1 at 60 frames a second; with a draw callback, the last second is drawn too (after-images need it).
+  function seek(s, t1, drawFn) {
+    var hist = STYLE[s.style].history || 1;          // a style that shows history (the weave: ~8 s) draws all of it
+    for (var t = Math.max(0, t1 - Math.max(3, hist + 0.5)), dt = 1 / 60; t < t1; t += dt) { step(s, t, dt); if (drawFn && t > t1 - hist) drawFn(t, dt); }
+  }
+
+  // Size the backing store to the canvas's layout box (not its zoomed screen box), at most 2x. The size comes from a
+  // ResizeObserver (e.w, e.h) when one is attached, so a frame never reads layout (reading clientWidth every frame
+  // can force a layout of the whole host page; on a large design canvas with many boards that stalls everything).
+  function fit(c, e) {
+    var w = e && e.w ? e.w : c.clientWidth, h = e && e.h ? e.h : c.clientHeight, dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (!w || !h) return null;
+    var bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+    if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
+    return { w: w, h: h, dpr: dpr };
+  }
+  function drawStill(c, style, pal, e) {
+    var z = fit(c, e); if (!z) return false;
+    var s = new State(style); STYLE[s.style].still(s, average());
+    render(c.getContext('2d'), z.w, z.h, z.dpr, s, 0, pal);
+    return true;
+  }
+
+  // One animation loop for every canvas this engine drives; offscreen canvases are skipped entirely.
+  var LIVE = [], running = false, due = 0;
+  function loop(ms) {
+    if (!LIVE.length) { running = false; return; }
+    requestAnimationFrame(loop);
+    var now = ms / 1000;
+    if (due && now < due - 0.002) return;                      // about 60 drawn frames a second on any screen (75, 120, 144, 240 Hz)
+    due = (due && now - due < 0.05) ? due + 1 / 60 : now + 1 / 60;
+    if (document.hidden) return;
+    for (var i = LIVE.length - 1; i >= 0; i--) {
+      var e = LIVE[i], c = e.c;
+      if (!c.isConnected) { if (e.io) e.io.disconnect(); if (e.ro) e.ro.disconnect(); c.__hmSpec = null; LIVE.splice(i, 1); continue; }
+      var dt = e.last ? Math.min(0.1, Math.max(0.001, now - e.last)) : 1 / 60; e.last = now;
+      var pal = c.getAttribute('data-palette');
+      if (c.getAttribute('data-motion') === 'still') {          // reduced motion: one still picture, redrawn only on resize
+        var key = e.w + 'x' + e.h + pal;
+        if (key !== e.stillKey && drawStill(c, e.style, pal, e)) e.stillKey = key;
+        continue;
+      }
+      e.stillKey = '';
+      if (!e.vis) continue;
+      var t = now - e.t0;
+      step(e.s, t, dt);
+      var z = fit(c, e); if (z) render(e.ctx, z.w, z.h, z.dpr, e.s, t, pal, dt);
+    }
+  }
+  function attach(c) {
+    if (!c || c.__hmSpec) return;
+    var style = c.getAttribute('data-spectrum') || 'satin', s = new State(style);
+    c.__hmSpec = s;
+    var freeze = c.getAttribute('data-freeze'), ctx = c.getContext('2d');
+    function drawNow(t, dt) { var z = fit(c, e); if (z) render(ctx, z.w, z.h, z.dpr, s, t, c.getAttribute('data-palette'), dt); }
+    var e = { c: c, s: s, ctx: ctx, style: style, w: c.clientWidth, h: c.clientHeight, vis: true, last: 0, stillKey: '' };
+    if (freeze && c.getAttribute('data-motion') === 'still') { drawStill(c, style, c.getAttribute('data-palette'), e); return; }
+    if (freeze) { seek(s, +freeze, drawNow); return; }
+    var pre = Math.max(PRE, (STYLE[s.style].history || 0) + 0.5);
+    e.t0 = performance.now() / 1000 - pre;
+    if (c.getAttribute('data-motion') !== 'still') seek(s, pre, drawNow);
+    if (window.IntersectionObserver) { e.io = new IntersectionObserver(function (en) { e.vis = en[en.length - 1].isIntersecting; }); e.io.observe(c); }
+    if (window.ResizeObserver) { e.ro = new ResizeObserver(function (en) { var r = en[en.length - 1].contentRect; e.w = r.width; e.h = r.height; }); e.ro.observe(c); }
+    LIVE.push(e);
+    if (!running) { running = true; requestAnimationFrame(loop); }
+  }
+  function scan(root) {                                        // cheap: only the spectrum canvases, never a walk of the whole page
+    if (!root || !root.querySelectorAll) return;
+    var list = root.querySelectorAll('canvas[data-spectrum]');
+    for (var i = 0; i < list.length; i++) attach(list[i]);
+  }
+  // Cost per frame for one style at a given size (style 'none' = an empty frame, the baseline to subtract).
+  // cpu=false: the page's own work (step + drawing commands; the graphics chip paints the pixels elsewhere).
+  // cpu=true: a software canvas, plus a 1-pixel read each frame so every pixel is really painted by the processor.
+  function measure(style, w, h, dpr, frames, cpu) {
+    var c = document.createElement('canvas'); c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+    var ctx = c.getContext('2d', cpu ? { willReadFrequently: true } : undefined), s = style === 'none' ? null : new State(style), t = 7, dt = 1 / 60, f;
+    if (s) s.cpu = !!cpu;
+    function frame() {
+      t += dt;
+      if (s) { step(s, t, dt); render(ctx, w, h, dpr, s, t, 'cover', dt); } else { ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h); }
+      if (cpu) ctx.getImageData(0, 0, 1, 1);
+    }
+    if (s) seek(s, t);
+    for (f = 0; f < 30; f++) frame();
+    var a = performance.now();
+    for (f = 0; f < frames; f++) frame();
+    return (performance.now() - a) / frames;
+  }
+  return { attach: attach, scan: scan, measure: measure, average: average, styles: Object.keys(STYLE),
+           STYLE: STYLE, State: State, render: render, follow: follow, fit: fit, N: N };   // the internals ui/spectrum.js drives
+})();
+self.__hmPack = { engine: ENGINE, catalog: [{"key": "embers", "name": "Embers", "hint": "Sparks rise from the outline"}, {"key": "charged", "name": "Charged embers", "hint": "Sparks crackle on the beats"}, {"key": "chargednotes", "name": "Charged embers + notes", "hint": "Crackling sparks, rising notes"}, {"key": "satin", "name": "Satin bars", "hint": "Classic bars, slow gold caps"}, {"key": "satinembers", "name": "Satin embers", "hint": "Bars, embers and rising notes"}, {"key": "stave", "name": "Plasma stave", "hint": "Notes lift off a plasma staff"}, {"key": "arcfil", "name": "Arc filament", "hint": "Plasma tube, sound waves, bolts"}, {"key": "notedrift", "name": "Note drift", "hint": "Notes drift off into the dark"}, {"key": "stars", "name": "Star constellation", "hint": "Stars the music joins up"}, {"key": "nebula", "name": "Nebula", "hint": "Gas that glows with music"}, {"key": "nova2", "name": "Nova", "hint": "The intro\u00e2\u20ac\u2122s burst, low to high"}] };
+})();
